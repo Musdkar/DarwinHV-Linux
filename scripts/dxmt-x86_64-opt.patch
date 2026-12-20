@@ -1,0 +1,722 @@
+diff --git a/src/d3d11/d3d11_texture_shared_native.cpp b/src/d3d11/d3d11_texture_shared_native.cpp
+index 0cfac0b..d637bce 100644
+--- a/src/d3d11/d3d11_texture_shared_native.cpp
++++ b/src/d3d11/d3d11_texture_shared_native.cpp
+@@ -5,6 +5,7 @@
+ #include "dxmt_format.hpp"
+ 
+ #include <cstdint>
++#include <cstring>
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <stdlib.h>
+@@ -14,12 +15,111 @@
+ 
+ namespace dxmt {
+ 
++/* Wire header written at byte 0 of the anonymous shm fd when a shared texture
++ * is backed by a VRAM-resident IOSurface instead of linear host-RAM pixels.
++ * Both wsd and DXMT's own OpenSharedResource recognize this header and import
++ * the IOSurface directly; the shm file still keeps its full virtual size via
++ * ftruncate (demand-paged, only page 0 touched) so virglrenderer's proxy size
++ * validation succeeds unchanged. */
++#define DXMT_IOSURFACE_SHM_MAGIC   0x534F4944u /* 'DIOS' */
++#define DXMT_IOSURFACE_SHM_VERSION 1u
++
++struct dxmt_iosurface_shm_desc {
++  uint32_t magic;
++  uint32_t version;
++  uint32_t iosurface_id;
++  uint32_t width;
++  uint32_t height;
++  uint32_t bytes_per_row;
++  uint32_t dxgi_format;
++  uint32_t pixel_format;
++  uint32_t owner_pid;
++  uint32_t checksum;
++  uint32_t reserved[6];
++};
++
++static_assert(sizeof(dxmt_iosurface_shm_desc) == 64, "IOSurface shm descriptor wire size");
++
++static uint32_t
++iosurface_desc_checksum(const dxmt_iosurface_shm_desc &d) {
++  uint32_t h = 0x811C9DC5u;
++  const uint32_t fields[9] = {
++    d.magic, d.version, d.iosurface_id, d.width, d.height,
++    d.bytes_per_row, d.dxgi_format, d.pixel_format, d.owner_pid,
++  };
++  for (uint32_t f : fields) {
++    h ^= f;
++    h *= 0x01000193u;
++  }
++  return h;
++}
++
++static bool
++iosurface_enabled() {
++  static int cached = -1;
++  if (cached < 0) {
++    const char *env = getenv("DXMT_SHARED_IOSURFACE");
++    cached = (env && (env[0] == '1' || env[0] == 'y' || env[0] == 'Y' || env[0] == 't' || env[0] == 'T')) ? 1 : 0;
++  }
++  return cached == 1;
++}
++
++static uint32_t
++dxgi_to_iosurface_fourcc(DXGI_FORMAT fmt) {
++  switch (fmt) {
++  case DXGI_FORMAT_B8G8R8A8_UNORM:
++  case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
++  case DXGI_FORMAT_B8G8R8A8_TYPELESS:
++  case DXGI_FORMAT_B8G8R8X8_UNORM:
++  case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
++  case DXGI_FORMAT_B8G8R8X8_TYPELESS:
++    return 0x42475241u; /* 'BGRA' (kCVPixelFormatType_32BGRA) */
++  case DXGI_FORMAT_R8G8B8A8_UNORM:
++  case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
++  case DXGI_FORMAT_R8G8B8A8_TYPELESS:
++    return 0x52474241u; /* 'RGBA' (kCVPixelFormatType_32RGBA) */
++  default:
++    return 0;
++  }
++}
++
+ static uint64_t
+ page_align(uint64_t n) {
+   const uint64_t page = (uint64_t)getpagesize();
+   return (n + page - 1) & ~(page - 1);
+ }
+ 
++static bool
++shm_read_iosurface_desc(int fd, uint64_t offset, dxmt_iosurface_shm_desc &out) {
++  struct stat st;
++  if (fstat(fd, &st) != 0 || st.st_size <= 0 || offset > (uint64_t)st.st_size ||
++      (uint64_t)st.st_size - offset < sizeof(out))
++    return false;
++  const uint64_t page = page_align(1);
++  const uint64_t floor_off = offset & ~(page - 1);
++  const uint64_t delta = offset - floor_off;
++  const uint64_t map_len = page_align(delta + sizeof(out));
++  if ((uint64_t)st.st_size < floor_off + map_len)
++    return false;
++  void *p = mmap(nullptr, map_len, PROT_READ, MAP_SHARED, fd, (off_t)floor_off);
++  if (p == MAP_FAILED)
++    return false;
++  memcpy(&out, (const uint8_t *)p + delta, sizeof(out));
++  munmap(p, map_len);
++  return true;
++}
++
++static bool
++shm_write_iosurface_desc(int fd, const dxmt_iosurface_shm_desc &hdr) {
++  const uint64_t page = page_align(1);
++  void *p = mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++  if (p == MAP_FAILED)
++    return false;
++  memcpy(p, &hdr, sizeof(hdr));
++  munmap(p, page);
++  return true;
++}
++
+ /* Anonymous shm: exclusively-created then immediately unlinked, so the fd is
+  * the only name. */
+ static int
+@@ -107,6 +207,108 @@ AllocateShmLinearTexture2D(
+   }
+   const uint64_t mapped_size = page_align(delta + logical_size);
+ 
++  /* VRAM-resident IOSurface fast path (avoids PCIe host-RAM bounce on discrete GPUs).
++   * Producer uses it when DXMT_SHARED_IOSURFACE=1 on a supported 4-bpp color format;
++   * consumer auto-detects the 'DIOS' wire header on import_fd regardless of env var. */
++  const uint32_t fourcc = dxgi_to_iosurface_fourcc(finalDesc.Format);
++  bool try_iosurface = false;
++  uint32_t import_surface_id = 0;
++  uint32_t import_fourcc = fourcc;
++  if (import_fd >= 0) {
++    dxmt_iosurface_shm_desc hdr = {};
++    if (shm_read_iosurface_desc(import_fd, offset, hdr) &&
++        hdr.magic == DXMT_IOSURFACE_SHM_MAGIC && hdr.version == DXMT_IOSURFACE_SHM_VERSION &&
++        hdr.iosurface_id != 0 && hdr.width == finalDesc.Width && hdr.height == finalDesc.Height &&
++        hdr.checksum == iosurface_desc_checksum(hdr)) {
++      try_iosurface = true;
++      import_surface_id = hdr.iosurface_id;
++      import_fourcc = hdr.pixel_format;
++    }
++  } else if (fourcc != 0 && format_desc.BytesPerTexel == 4 && iosurface_enabled()) {
++    try_iosurface = true;
++  }
++
++  if (try_iosurface) {
++    WMTTextureInfo ios_info = info;
++    ios_info.mach_port = 0;
++    ios_info.options = WMTResourceHazardTrackingModeUntracked;
++    uint32_t surface_id = import_surface_id;
++    uint32_t actual_bpr = (uint32_t)stride;
++    auto mtl_tex = pDevice->GetMTLDevice().newIOSurfaceTexture(
++        ios_info, import_fourcc, format_desc.BytesPerTexel, &surface_id, &actual_bpr
++    );
++    if (mtl_tex) {
++      uint64_t ios_stride = actual_bpr;
++      uint64_t ios_logical_size = ios_stride * (uint64_t)finalDesc.Height;
++      uint64_t ios_mapped_size = page_align(delta + ios_logical_size);
++      int pod_fd = -1;
++      if (import_fd >= 0) {
++        pod_fd = dup(import_fd);
++      } else {
++        /* Keep full virtual size so virglrenderer proxy shm size validation passes;
++         * only page 0 (64-byte descriptor) is written, so physical RAM stays 1 page. */
++        pod_fd = anon_shm_file(ios_mapped_size);
++        if (pod_fd >= 0) {
++          dxmt_iosurface_shm_desc hdr = {};
++          hdr.magic = DXMT_IOSURFACE_SHM_MAGIC;
++          hdr.version = DXMT_IOSURFACE_SHM_VERSION;
++          hdr.iosurface_id = surface_id;
++          hdr.width = finalDesc.Width;
++          hdr.height = finalDesc.Height;
++          hdr.bytes_per_row = actual_bpr;
++          hdr.dxgi_format = (uint32_t)finalDesc.Format;
++          hdr.pixel_format = fourcc;
++          hdr.owner_pid = (uint32_t)getpid();
++          hdr.checksum = iosurface_desc_checksum(hdr);
++          if (!shm_write_iosurface_desc(pod_fd, hdr)) {
++            close(pod_fd);
++            pod_fd = -1;
++          }
++        }
++      }
++      if (pod_fd >= 0) {
++        Flags<TextureAllocationFlag> flags;
++        flags.set(TextureAllocationFlag::Shared);
++        if (ios_info.options & WMTResourceStorageModeManaged)
++          flags.set(TextureAllocationFlag::GpuManaged);
++        if (finalDesc.Usage == D3D11_USAGE_IMMUTABLE)
++          flags.set(TextureAllocationFlag::GpuReadonly);
++        if (!(finalDesc.BindFlags & (D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL)))
++          flags.set(TextureAllocationFlag::ShaderReadonly);
++
++        Rc<Texture> texture = new Texture(ios_info, pDevice->GetMTLDevice());
++        Rc<TextureAllocation> allocation = texture->allocateFromTexture(std::move(mtl_tex), ios_info, flags);
++        if (allocation && allocation->texture()) {
++          out_pod.magic = DXMT_SHARED_TEXTURE_MAGIC;
++          out_pod.version = DXMT_SHARED_HANDLE_VERSION;
++          out_pod.fd = pod_fd;
++          out_pod.width = finalDesc.Width;
++          out_pod.height = finalDesc.Height;
++          out_pod.dxgi_format = finalDesc.Format;
++          out_pod.mip_levels = finalDesc.MipLevels;
++          out_pod.array_size = finalDesc.ArraySize;
++          out_pod.sample_count = finalDesc.SampleDesc.Count;
++          out_pod.bind_flags = finalDesc.BindFlags;
++          out_pod.misc_flags = finalDesc.MiscFlags;
++          out_pod.cpu_access = finalDesc.CPUAccessFlags;
++          out_pod.stride = ios_stride;
++          out_pod.size = ios_logical_size;
++          out_pod.offset = offset;
++
++          out_texture = std::move(texture);
++          out_allocation = std::move(allocation);
++          return S_OK;
++        }
++        close(pod_fd);
++      }
++    }
++    if (import_fd >= 0) {
++      ERR("shm texture: IOSurface import failed (id=", import_surface_id, ")");
++      return E_FAIL;
++    }
++    WARN("shm texture: IOSurface allocation failed, falling back to POSIX shm");
++  }
++
+   int fd = import_fd >= 0 ? import_fd : anon_shm_file(mapped_size);
+   if (fd < 0) {
+     ERR("shm texture: shm_open failed: ", errno);
+diff --git a/src/dxmt/dxmt_texture.cpp b/src/dxmt/dxmt_texture.cpp
+index 387233b..6645cc5 100644
+--- a/src/dxmt/dxmt_texture.cpp
++++ b/src/dxmt/dxmt_texture.cpp
+@@ -214,6 +214,13 @@ Texture::allocateFromBuffer(
+   return new TextureAllocation(this, std::move(buffer), mapped, offset, info, bytes_per_row_, flags);
+ }
+ 
++Rc<TextureAllocation>
++Texture::allocateFromTexture(
++    WMT::Reference<WMT::Texture> &&texture, const WMTTextureInfo &info, Flags<TextureAllocationFlag> flags
++) {
++  return new TextureAllocation(this, std::move(texture), info, flags);
++}
++
+ Rc<TextureAllocation>
+ Texture::allocate(Flags<TextureAllocationFlag> flags, WMT::Heap heap, uint64_t heap_offset) {
+   WMTResourceOptions options = WMTResourceHazardTrackingModeUntracked;
+diff --git a/src/dxmt/dxmt_texture.hpp b/src/dxmt/dxmt_texture.hpp
+index ddb2f79..b5be09e 100644
+--- a/src/dxmt/dxmt_texture.hpp
++++ b/src/dxmt/dxmt_texture.hpp
+@@ -285,6 +285,10 @@ public:
+   allocateFromBuffer(
+       WMT::Reference<WMT::Buffer> &&buffer, void *mapped, unsigned offset, Flags<TextureAllocationFlag> flags
+   );
++  Rc<TextureAllocation>
++  allocateFromTexture(
++      WMT::Reference<WMT::Texture> &&texture, const WMTTextureInfo &info, Flags<TextureAllocationFlag> flags
++  );
+ 
+   TextureView &view(TextureViewKey key);
+   TextureView &view(TextureViewKey key, TextureAllocation *allocation);
+diff --git a/src/nativemetal/meson.build b/src/nativemetal/meson.build
+index 7c67129..f6191b5 100644
+--- a/src/nativemetal/meson.build
++++ b/src/nativemetal/meson.build
+@@ -11,6 +11,7 @@ winemetal_ld_args = [
+   '-framework', 'MetalFX', '-weak_framework', 'Foundation',
+   '-weak_framework', 'CoreGraphics', '-weak_framework', 'QuartzCore',
+   '-weak_framework', 'ColorSync',   '-weak_framework', 'Cocoa',
++  '-weak_framework', 'IOSurface',
+   '-lsqlite3',
+ ]
+ 
+diff --git a/src/util/util_win32_compat.h b/src/util/util_win32_compat.h
+index 87c8505..d506a91 100644
+--- a/src/util/util_win32_compat.h
++++ b/src/util/util_win32_compat.h
+@@ -4,6 +4,11 @@
+ 
+ #include <windows.h>
+ 
++#ifdef __APPLE__
++#include <pthread.h>
++#include <sys/qos.h>
++#endif
++
+ #include "log/log.hpp"
+ 
+ #define THREAD_PRIORITY_TIME_CRITICAL 15
+@@ -14,8 +19,12 @@ inline HANDLE GetCurrentProcess() {
+ }
+ 
+ inline HANDLE GetCurrentThread() {
++#ifdef __APPLE__
++  return (HANDLE)(uintptr_t)-2; /* Win32 current-thread pseudo-handle */
++#else
+   dxmt::Logger::warn("GetCurrentThread not implemented.");
+   return nullptr;
++#endif
+ }
+ 
+ inline DWORD GetCurrentProcessId() {
+@@ -30,6 +39,16 @@ inline BOOL ProcessIdToSessionId(DWORD pid, DWORD *id) {
+ }
+ 
+ inline BOOL SetThreadPriority(HANDLE hThread, int nPriority) {
++#ifdef __APPLE__
++  if (hThread == (HANDLE)(uintptr_t)-2 || hThread == nullptr) {
++    qos_class_t qos = QOS_CLASS_USER_INITIATED;
++    if (nPriority >= THREAD_PRIORITY_TIME_CRITICAL || nPriority > 0)
++      qos = QOS_CLASS_USER_INTERACTIVE;
++    else if (nPriority < 0)
++      qos = QOS_CLASS_UTILITY;
++    return pthread_set_qos_class_self_np(qos, 0) == 0 ? TRUE : FALSE;
++  }
++#endif
+   dxmt::Logger::warn("SetThreadPriority not implemented.");
+   return FALSE;
+ }
+diff --git a/src/winemetal/Metal.hpp b/src/winemetal/Metal.hpp
+index 43ee781..702c639 100644
+--- a/src/winemetal/Metal.hpp
++++ b/src/winemetal/Metal.hpp
+@@ -841,6 +841,18 @@ public:
+     return Reference<Texture>(MTLDevice_newTexture(handle, &info));
+   }
+ 
++#ifndef _WIN32
++  Reference<Texture>
++  newIOSurfaceTexture(
++      WMTTextureInfo &info, uint32_t fourcc, uint32_t bytes_per_element, uint32_t *io_surface_id,
++      uint32_t *io_bytes_per_row
++  ) {
++    return Reference<Texture>(
++        MTLDevice_newIOSurfaceTexture(handle, &info, fourcc, bytes_per_element, io_surface_id, io_bytes_per_row)
++    );
++  }
++#endif
++
+   Reference<Library>
+   newLibrary(const void *bytecode, uint64_t bytecode_length, Error &error) {
+     auto data = DispatchData_alloc_init((uint64_t)bytecode, bytecode_length);
+diff --git a/src/winemetal/unix/dxmt_native_event.c b/src/winemetal/unix/dxmt_native_event.c
+index ef414aa..dfcb2db 100644
+--- a/src/winemetal/unix/dxmt_native_event.c
++++ b/src/winemetal/unix/dxmt_native_event.c
+@@ -17,7 +17,7 @@
+ 
+ #include <errno.h>
+ #include <fcntl.h>
+-#include <pthread.h>
++#include <os/lock.h>
+ #include <stdatomic.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -29,11 +29,12 @@
+ 
+ struct dxmt_evt_core {
+   _Atomic uint32_t refs;
+-  int manual_reset; /* immutable after creation */
+-  int kq;           /* the signaled state; immutable after creation */
+-  pthread_mutex_t pipe_mtx;
+-  int pipe_r; /* read end handed out (dup'd) by dxmt_event_dup_fd */
+-  int pipe_w; /* write end poked alongside the kqueue trigger */
++  _Atomic int signaled; /* authoritative state when kq < 0; mirrors kq otherwise */
++  int manual_reset;     /* immutable after creation */
++  os_unfair_lock lock;  /* guards lazy kq/pipe creation and signal/clear transitions */
++  int kq;               /* lazily created on first dxmt_event_wait() */
++  int pipe_r;           /* read end handed out (dup'd) by dxmt_event_dup_fd */
++  int pipe_w;           /* write end poked alongside state transition */
+ };
+ 
+ struct dxmt_evt {
+@@ -69,12 +70,8 @@ set_cloexec_nonblock(int fd) {
+     fcntl(fd, F_SETFL, stflags | O_NONBLOCK);
+ }
+ 
+-/* Peek at the signaled state.  Manual-reset: a zero-timeout read is
+- * non-consuming (no EV_CLEAR).  Auto-reset: the read consumes the trigger,
+- * so re-arm it with NOTE_TRIGGER — a waiter whose wakeup this stole is
+- * re-woken by the re-trigger, and the state stays signaled throughout. */
+ static int
+-event_peek_signaled(struct dxmt_evt_core *c) {
++event_peek_signaled_kq(struct dxmt_evt_core *c) {
+   struct kevent out;
+   struct timespec zero = {0, 0};
+   if (kevent(c->kq, NULL, 0, &out, 1, &zero) <= 0)
+@@ -110,16 +107,39 @@ pipe_drain(int r) {
+   } while (n > 0 || (n < 0 && errno == EINTR));
+ }
+ 
++static int
++event_ensure_kq_locked(struct dxmt_evt_core *c) {
++  if (c->kq >= 0)
++    return 1;
++  int kq = kqueue();
++  if (kq < 0)
++    return 0;
++  int fdflags = fcntl(kq, F_GETFD);
++  if (fdflags >= 0)
++    fcntl(kq, F_SETFD, fdflags | FD_CLOEXEC);
++  if (!event_register(kq, c->manual_reset)) {
++    close(kq);
++    return 0;
++  }
++  c->kq = kq;
++  if (atomic_load_explicit(&c->signaled, memory_order_acquire)) {
++    struct kevent ev;
++    EV_SET(&ev, 1, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
++    kevent(c->kq, &ev, 1, NULL, 0, NULL);
++  }
++  return 1;
++}
++
+ static int
+ event_ensure_pipe(struct dxmt_evt_core *c) {
+-  pthread_mutex_lock(&c->pipe_mtx);
++  os_unfair_lock_lock(&c->lock);
+   if (c->pipe_r >= 0) {
+-    pthread_mutex_unlock(&c->pipe_mtx);
++    os_unfair_lock_unlock(&c->lock);
+     return 1;
+   }
+   int fds[2];
+   if (pipe(fds) != 0) {
+-    pthread_mutex_unlock(&c->pipe_mtx);
++    os_unfair_lock_unlock(&c->lock);
+     return 0;
+   }
+   set_cloexec_nonblock(fds[0]);
+@@ -128,34 +148,43 @@ event_ensure_pipe(struct dxmt_evt_core *c) {
+   c->pipe_w = fds[1];
+   /* Prime the pipe if the event is already signaled so a dup taken after
+    * the signal still reports readable. */
+-  if (event_peek_signaled(c))
++  int is_sig = (c->kq >= 0) ? event_peek_signaled_kq(c)
++                            : atomic_load_explicit(&c->signaled, memory_order_acquire);
++  if (is_sig)
+     pipe_write_token(c->pipe_w);
+-  pthread_mutex_unlock(&c->pipe_mtx);
++  os_unfair_lock_unlock(&c->lock);
+   return 1;
+ }
+ 
+ static void
+ event_signal_core(struct dxmt_evt_core *c) {
+-  struct kevent ev;
+-  EV_SET(&ev, 1, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+-  kevent(c->kq, &ev, 1, NULL, 0, NULL);
+-  /* Trigger is set; take the lock only to poke the pipe.  A first-dup that
+-   * publishes the pipe after this trigger observes it via its post-creation
+-   * peek, so the token is never lost. */
+-  pthread_mutex_lock(&c->pipe_mtx);
+-  pipe_write_token(c->pipe_w);
+-  pthread_mutex_unlock(&c->pipe_mtx);
++  os_unfair_lock_lock(&c->lock);
++  atomic_store_explicit(&c->signaled, 1, memory_order_release);
++  int kq = c->kq;
++  int pw = c->pipe_w;
++  if (pw >= 0)
++    pipe_write_token(pw);
++  if (kq >= 0) {
++    struct kevent ev;
++    EV_SET(&ev, 1, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
++    kevent(kq, &ev, 1, NULL, 0, NULL);
++  }
++  os_unfair_lock_unlock(&c->lock);
+ }
+ 
+ static void
+ event_clear_core(struct dxmt_evt_core *c) {
+-  struct kevent ev;
+-  EV_SET(&ev, 1, EVFILT_USER, EV_DELETE, 0, 0, NULL);
+-  kevent(c->kq, &ev, 1, NULL, 0, NULL);
+-  event_register(c->kq, c->manual_reset);
+-  pthread_mutex_lock(&c->pipe_mtx);
+-  pipe_drain(c->pipe_r);
+-  pthread_mutex_unlock(&c->pipe_mtx);
++  os_unfair_lock_lock(&c->lock);
++  atomic_store_explicit(&c->signaled, 0, memory_order_release);
++  if (c->kq >= 0) {
++    struct kevent ev;
++    EV_SET(&ev, 1, EVFILT_USER, EV_DELETE, 0, 0, NULL);
++    kevent(c->kq, &ev, 1, NULL, 0, NULL);
++    event_register(c->kq, c->manual_reset);
++  }
++  if (c->pipe_r >= 0)
++    pipe_drain(c->pipe_r);
++  os_unfair_lock_unlock(&c->lock);
+ }
+ 
+ static void
+@@ -166,41 +195,27 @@ core_unref(struct dxmt_evt_core *c) {
+     close(c->pipe_r);
+   if (c->pipe_w >= 0)
+     close(c->pipe_w);
+-  close(c->kq);
+-  pthread_mutex_destroy(&c->pipe_mtx);
++  if (c->kq >= 0)
++    close(c->kq);
+   free(c);
+ }
+ 
+ void *
+ dxmt_event_create(int manual_reset, int initial_state) {
+-  int kq = kqueue();
+-  if (kq < 0)
+-    return NULL;
+-  int fdflags = fcntl(kq, F_GETFD);
+-  if (fdflags >= 0)
+-    fcntl(kq, F_SETFD, fdflags | FD_CLOEXEC);
+-  if (!event_register(kq, manual_reset)) {
+-    close(kq);
+-    return NULL;
+-  }
+-
+   struct dxmt_evt_core *c = calloc(1, sizeof(*c));
+-  if (!c) {
+-    close(kq);
++  if (!c)
+     return NULL;
+-  }
+   atomic_store_explicit(&c->refs, 1, memory_order_relaxed);
++  atomic_store_explicit(&c->signaled, initial_state ? 1 : 0, memory_order_relaxed);
+   c->manual_reset = manual_reset != 0;
+-  c->kq = kq;
+-  pthread_mutex_init(&c->pipe_mtx, NULL);
++  c->lock = OS_UNFAIR_LOCK_INIT;
++  c->kq = -1;
+   c->pipe_r = -1;
+   c->pipe_w = -1;
+-  if (initial_state)
+-    event_signal_core(c);
+ 
+   struct dxmt_evt *e = malloc(sizeof(*e));
+   if (!e) {
+-    core_unref(c);
++    free(c);
+     return NULL;
+   }
+   e->magic = EVT_MAGIC;
+@@ -239,9 +254,9 @@ dxmt_event_dup_fd(void *handle) {
+     return -1;
+   if (!event_ensure_pipe(e->core))
+     return -1;
+-  pthread_mutex_lock(&e->core->pipe_mtx);
++  os_unfair_lock_lock(&e->core->lock);
+   int fd = e->core->pipe_r >= 0 ? dup(e->core->pipe_r) : -1;
+-  pthread_mutex_unlock(&e->core->pipe_mtx);
++  os_unfair_lock_unlock(&e->core->lock);
+   return fd;
+ }
+ 
+@@ -251,6 +266,13 @@ dxmt_event_wait(void *handle, uint64_t timeout_ns) {
+   if (!e)
+     return DXMT_EVT_WAIT_FAILED;
+ 
++  os_unfair_lock_lock(&e->core->lock);
++  int ok = event_ensure_kq_locked(e->core);
++  int kq = e->core->kq;
++  os_unfair_lock_unlock(&e->core->lock);
++  if (!ok)
++    return DXMT_EVT_WAIT_FAILED;
++
+   uint64_t deadline = 0;
+   if (timeout_ns != DXMT_EVT_WAIT_INFINITE)
+     deadline = clock_gettime_nsec_np(CLOCK_MONOTONIC) + timeout_ns;
+@@ -266,20 +288,16 @@ dxmt_event_wait(void *handle, uint64_t timeout_ns) {
+       tsp = &ts;
+     }
+     struct kevent out;
+-    int n = kevent(e->core->kq, NULL, 0, &out, 1, tsp);
++    int n = kevent(kq, NULL, 0, &out, 1, tsp);
+     if (n > 0) {
+-      /* Auto-reset: this waiter consumed the single trigger, so the
+-       * pollable pipe must clear too.  Manual-reset stays signaled.
+-       * The drain can also eat the token of a second signal that landed
+-       * after our kevent consumed the trigger; if the event is signaled
+-       * again already, put a token back so the exported fd stays in
+-       * sync with the kqueue state. */
+       if (!e->core->manual_reset) {
+-        pthread_mutex_lock(&e->core->pipe_mtx);
++        os_unfair_lock_lock(&e->core->lock);
+         pipe_drain(e->core->pipe_r);
+-        if (event_peek_signaled(e->core))
++        int still = event_peek_signaled_kq(e->core);
++        atomic_store_explicit(&e->core->signaled, still, memory_order_release);
++        if (still)
+           pipe_write_token(e->core->pipe_w);
+-        pthread_mutex_unlock(&e->core->pipe_mtx);
++        os_unfair_lock_unlock(&e->core->lock);
+       }
+       return DXMT_EVT_WAIT_SIGNALED;
+     }
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 456902e..208e4c6 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -6,6 +6,9 @@
+ #import <Metal/Metal.h>
+ #import <MetalFX/MetalFX.h>
+ #import <QuartzCore/QuartzCore.h>
++#ifndef _WIN32
++#import <IOSurface/IOSurface.h>
++#endif
+ #include "objc/objc-runtime.h"
+ #include <bootstrap.h>
+ #include <mach/mach_port.h>
+@@ -2681,7 +2684,14 @@ _SharedEventListener_start(void *obj) {
+ static NTSTATUS
+ _SharedEventListener_create(void *obj) {
+   struct unixcall_generic_obj_ret *params = obj;
+-  params->ret = (obj_handle_t)[[MTLSharedEventListener alloc] init];
++  dispatch_queue_attr_t attr =
++      dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
++  dispatch_queue_t q = dispatch_queue_create("dxmt.shared_event", attr);
++  MTLSharedEventListener *listener =
++      q ? [[MTLSharedEventListener alloc] initWithDispatchQueue:q] : [[MTLSharedEventListener alloc] init];
++  if (q)
++    dispatch_release(q);
++  params->ret = (obj_handle_t)listener;
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -2804,6 +2814,74 @@ _MTLDevice_newSharedTexture(void *obj) {
+   return STATUS_SUCCESS;
+ }
+ 
++#ifndef _WIN32
++obj_handle_t
++MTLDevice_newIOSurfaceTexture(
++    obj_handle_t device_handle, struct WMTTextureInfo *info, uint32_t fourcc, uint32_t bytes_per_element,
++    uint32_t *io_surface_id, uint32_t *io_bytes_per_row
++) {
++  if (!device_handle || !info || !io_surface_id || !io_bytes_per_row || !info->width || !info->height ||
++      !bytes_per_element)
++    return 0;
++
++  id<MTLDevice> device = (id<MTLDevice>)device_handle;
++  IOSurfaceRef surf = NULL;
++  if (*io_surface_id != 0) {
++    surf = IOSurfaceLookup(*io_surface_id);
++    if (!surf)
++      return 0;
++    if (IOSurfaceGetWidth(surf) != info->width || IOSurfaceGetHeight(surf) != info->height) {
++      CFRelease(surf);
++      return 0;
++    }
++    *io_bytes_per_row = (uint32_t)IOSurfaceGetBytesPerRow(surf);
++  } else {
++    uint32_t bpr = *io_bytes_per_row;
++    if (bpr < info->width * bytes_per_element)
++      bpr = (info->width * bytes_per_element + 255u) & ~255u;
++    size_t alloc_size = (size_t)bpr * info->height;
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++    NSDictionary *props = @{
++      (id)kIOSurfaceWidth : @(info->width),
++      (id)kIOSurfaceHeight : @(info->height),
++      (id)kIOSurfaceBytesPerElement : @(bytes_per_element),
++      (id)kIOSurfaceBytesPerRow : @(bpr),
++      (id)kIOSurfaceAllocSize : @(alloc_size),
++      (id)kIOSurfacePixelFormat : @(fourcc),
++      (id)kIOSurfaceIsGlobal : @YES,
++    };
++#pragma clang diagnostic pop
++    surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
++    if (!surf)
++      return 0;
++    IOSurfaceID sid = IOSurfaceGetID(surf);
++    if (!sid) {
++      CFRelease(surf);
++      return 0;
++    }
++    *io_surface_id = sid;
++    *io_bytes_per_row = (uint32_t)IOSurfaceGetBytesPerRow(surf);
++  }
++
++  MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
++  fill_texture_descriptor(desc, info);
++  desc.storageMode = [device hasUnifiedMemory] ? MTLStorageModeShared : MTLStorageModeManaged;
++  desc.hazardTrackingMode = MTLHazardTrackingModeUntracked;
++  info->options = (enum WMTResourceOptions)desc.resourceOptions;
++
++  id<MTLTexture> ret = [device newTextureWithDescriptor:desc iosurface:surf plane:0];
++  [desc release];
++  CFRelease(surf); /* Metal texture retains the backing IOSurface for its lifetime. */
++  if (!ret)
++    return 0;
++
++  info->gpu_resource_id = [ret gpuResourceID]._impl;
++  info->mach_port = 0;
++  return (obj_handle_t)ret;
++}
++#endif
++
+ /* Private API to register a mach port with the bootstrap server */
+ extern kern_return_t bootstrap_register2(mach_port_t bp, name_t service_name, mach_port_t sp, int flags);
+ 
+diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
+index c1d7751..c264d46 100644
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -2003,6 +2003,13 @@ WINEMETAL_API bool WMTSetMetalShaderCachePath(const char *path);
+ 
+ WINEMETAL_API obj_handle_t MTLDevice_newSharedTexture(obj_handle_t device, struct WMTTextureInfo *info);
+ 
++#ifndef _WIN32
++WINEMETAL_API obj_handle_t MTLDevice_newIOSurfaceTexture(
++    obj_handle_t device, struct WMTTextureInfo *info, uint32_t fourcc, uint32_t bytes_per_element,
++    uint32_t *io_surface_id, uint32_t *io_bytes_per_row
++);
++#endif
++
+ WINEMETAL_API bool WMTBootstrapRegister(const char *name, mach_port_t mach_port);
+ 
+ WINEMETAL_API bool WMTBootstrapLookUp(const char *name, mach_port_t *mach_port);

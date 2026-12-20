@@ -1,0 +1,30 @@
+# Build outputs and debug artifacts
+build/
+**/build/
+*.o
+*.obj
+*.d
+*.a
+*.dylib
+*.dSYM/
+*.bin
+*.elf
+*.exe
+*.log
+
+# Compiled prototype probe binaries
+prototype/metal-probe/metal_probe
+prototype/metal-probe/dxmt_smoke
+prototype/metal-probe/vtest_smoke
+
+# Upstream research clones & fetched runtimes/tools (tracked independently)
+upstream/
+runtime/
+.tools/
+
+# macOS / editor junk
+.DS_Store
+*.swp
+*~
+.vscode/
+.idea/

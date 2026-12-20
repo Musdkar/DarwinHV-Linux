@@ -1,0 +1,1955 @@
+diff --git a/fexdarwin/src/DarwinCpuClock.c b/fexdarwin/src/DarwinCpuClock.c
+index 2f58d7b..b49fbe7 100644
+--- a/fexdarwin/src/DarwinCpuClock.c
++++ b/fexdarwin/src/DarwinCpuClock.c
+@@ -9,8 +9,21 @@
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <string.h>
++#include <sys/sysctl.h>
+ 
+ uint32_t fexdarwin_cpu_max_khz(void) {
++#if defined(__x86_64__)
++  static const char *keys[] = { "hw.cpufrequency_max", "hw.cpufrequency", "machdep.tsc.frequency" };
++  for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
++    uint64_t hz = 0;
++    size_t sz = sizeof(hz);
++    if (sysctlbyname(keys[i], &hz, &sz, NULL, 0) == 0 && hz >= 100000000ULL) {
++      uint64_t khz = hz / 1000ULL;
++      if (khz >= 100000ULL && khz <= 10000000ULL) return (uint32_t)khz;
++    }
++  }
++  return 0;
++#else
+   io_registry_entry_t pmgr = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/arm-io/pmgr");
+   uint32_t best = 0;
+   if (!pmgr) return 0;
+@@ -27,4 +40,5 @@ uint32_t fexdarwin_cpu_max_khz(void) {
+   }
+   IOObjectRelease(pmgr);
+   return best;
++#endif
+ }
+diff --git a/lkd/CMakeLists.txt b/lkd/CMakeLists.txt
+index e4d6524..4e60146 100644
+--- a/lkd/CMakeLists.txt
++++ b/lkd/CMakeLists.txt
+@@ -4,8 +4,8 @@
+ cmake_minimum_required(VERSION 3.20)
+ project(lkd C)
+ 
+-if(NOT APPLE OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
+-  message(WARNING "LKD targets arm64 macOS; other hosts are not supported")
++if(NOT APPLE OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64|x86_64")
++  message(WARNING "LKD targets arm64 or x86_64 macOS; other hosts are not supported")
+ endif()
+ 
+ set(CMAKE_C_STANDARD 11)
+diff --git a/lkd/include/lkd/lkd.h b/lkd/include/lkd/lkd.h
+index e835248..07fa09a 100644
+--- a/lkd/include/lkd/lkd.h
++++ b/lkd/include/lkd/lkd.h
+@@ -357,6 +357,57 @@ void lkd_trace_enable(int on);
+ /* Number of times syscall nr hit the unimplemented path (-ENOSYS) since init. ANY, lock-free. */
+ uint64_t lkd_enosys_count(unsigned nr);
+ 
++/* ---- 11. MM shadow hooks & VMA queries (Hypervisor.framework / AMDHV support) ----------------- */
++
++/* Optional callbacks registered via lkd_mm_set_shadow_ops(). Invoked by the mm module while holding
++ * mm->lock (serialized across threads, never holding mm->vlock or mm_watch_lock; suppressed during
++ * lkd_mm_fork_child before ops->fork_child creates the child's VM):
++ *   on_map(gva, hva, len, prot)   - new, expanded, moved, or re-populated VMA installed on host
++ *   on_protect(gva, len, prot)    - protection updated over [gva, gva+len)
++ *   on_unmap(gva, len)            - mapped VMA range removed, overwritten, discarded (MADV_DONTNEED /
++ *                                   MREMAP_DONTUNMAP), or torn down on exec/exit (called BEFORE host
++ *                                   backing is reset so hv_vm_unmap runs while backing is still live).
++ * Callbacks must NOT re-enter lkd_mm_* APIs. Pass NULL to clear hooks. */
++typedef struct lkd_mm_shadow_ops {
++    size_t size; /* sizeof(lkd_mm_shadow_ops) */
++    void (*on_map)(uint64_t gva, void *hva, uint64_t len, uint32_t prot);
++    void (*on_protect)(uint64_t gva, uint64_t len, uint32_t prot);
++    void (*on_unmap)(uint64_t gva, uint64_t len);
++} lkd_mm_shadow_ops;
++
++void lkd_mm_set_shadow_ops(const lkd_mm_shadow_ops *ops);
++
++/* Query the VMA containing gva in task t's address space (for lazy EPT/NPT fault handling).
++ * Returns 0 and fills non-NULL outputs, or -LX_ENOENT if unmapped. Takes only VMA read lock. */
++int lkd_mm_query_vma(lkd_task *t, uint64_t gva, uint64_t *start, uint64_t *end, uint32_t *prot);
++
++/* Walk every live VMA of task t's address space in ascending guest-address order (under VMA read lock).
++ * Stops early and returns the callback's value if cb returns nonzero. Useful for rebuilding NPT/hv_vm_map
++ * mappings in ops->fork_child(). */
++int lkd_mm_for_each_vma(lkd_task *t,
++                        int (*cb)(uint64_t gva, void *hva, uint64_t len, uint32_t prot, void *ctx),
++                        void *ctx);
++
++/* ---- 12. Engine fast-path futex short-wait ---------------------------------------------------- */
++
++#define LKD_FUTEX_SHORT_FALLBACK 1
++
++/* Bounded private futex wait usable directly on an engine vCPU worker thread when SUD/ptrace/trace
++ * allow bypassing lkd_syscall(). Called with lkd_set_current(t) active.
++ *   preempt_flag: optional C11/C++20 atomic u32 polled via __ATOMIC_SEQ_CST; non-zero requests
++ *                 immediate bail-out with LKD_FUTEX_SHORT_FALLBACK unless already woken/timed-out.
++ *   is_bitset:    0 for FUTEX_WAIT (relative utime), nonzero for FUTEX_WAIT_BITSET (absolute utime).
++ * Returns: 0 (woken), -LX_EAGAIN, -LX_ETIMEDOUT (guest deadline expired), -LX_EINVAL/-LX_EFAULT/
++ *          -LX_ENOMEM/-LX_ENOSYS, or LKD_FUTEX_SHORT_FALLBACK (1) to fall back to lkd_syscall(). */
++int64_t lkd_futex_try_short_wait(lkd_task *t, uint64_t uaddr, uint32_t val,
++                                 uint32_t bitset, uint64_t utime, int is_bitset,
++                                 int clockrt, uint64_t max_wait_ns,
++                                 const uint32_t *preempt_flag);
++
++/* Ring t's private futex wait word without writing to the wake pipe. Pair with a seq_cst store to
++ * *preempt_flag before calling. ANY thread, lock-free, never blocks. */
++void lkd_futex_preempt_wake(lkd_task *t);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/lkd/src/core/block.c b/lkd/src/core/block.c
+index 4f10b1d..f010cab 100644
+--- a/lkd/src/core/block.c
++++ b/lkd/src/core/block.c
+@@ -5,6 +5,7 @@
+  * signal arriving at the right instant. See lkd_internal.h.
+  */
+ #include <fcntl.h>
++#include <mach/mach_time.h>
+ #include <poll.h>
+ #include <time.h>
+ #include <unistd.h>
+@@ -15,9 +16,18 @@
+ 
+ int64_t lkd_host_mono_ns(void)
+ {
+-    struct timespec ts;
+-    clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+-    return (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec;
++    static _Atomic uint64_t cached_tb; /* low 32: numer, high 32: denom */
++    uint64_t tb = atomic_load_explicit(&cached_tb, memory_order_relaxed);
++    if (__builtin_expect(!tb, 0)) {
++        mach_timebase_info_data_t info;
++        mach_timebase_info(&info);
++        tb = (uint64_t)info.numer | ((uint64_t)info.denom << 32);
++        atomic_store_explicit(&cached_tb, tb, memory_order_relaxed);
++    }
++    uint64_t ticks = mach_continuous_time();
++    uint32_t numer = (uint32_t)tb, denom = (uint32_t)(tb >> 32);
++    if (__builtin_expect(numer == denom, 1)) return (int64_t)ticks;
++    return (int64_t)((__uint128_t)ticks * numer / denom);
+ }
+ 
+ void lkd_task_wake(lkd_task *t)
+diff --git a/lkd/src/core/stubs_mm.c b/lkd/src/core/stubs_mm.c
+index 7352971..71f461e 100644
+--- a/lkd/src/core/stubs_mm.c
++++ b/lkd/src/core/stubs_mm.c
+@@ -79,3 +79,16 @@ LKD_WEAK void lkd_mm_set_mmap_base(lkd_mm *mm, uint64_t v) { (void)mm; (void)v;
+ LKD_WEAK uint64_t lkd_mm_window_guest_lo(void) { return 0; }
+ LKD_WEAK uint64_t lkd_mm_window_guest_hi(void) { return 0; }
+ LKD_WEAK void lkd_mm_file_written(struct lkd_fdobj *file, uint64_t off, uint64_t len) { (void)file; (void)off; (void)len; }
++LKD_WEAK void lkd_mm_set_shadow_ops(const lkd_mm_shadow_ops *ops) { (void)ops; }
++LKD_WEAK int lkd_mm_query_vma(lkd_task *t, uint64_t gva, uint64_t *start, uint64_t *end, uint32_t *prot)
++{
++    (void)t; (void)gva; (void)start; (void)end; (void)prot;
++    return -LX_ENOENT;
++}
++LKD_WEAK int lkd_mm_for_each_vma(lkd_task *t,
++                                 int (*cb)(uint64_t gva, void *hva, uint64_t len, uint32_t prot, void *ctx),
++                                 void *ctx)
++{
++    (void)t; (void)cb; (void)ctx;
++    return 0;
++}
+diff --git a/lkd/src/core/usermem.c b/lkd/src/core/usermem.c
+index 92cd060..74fcce1 100644
+--- a/lkd/src/core/usermem.c
++++ b/lkd/src/core/usermem.c
+@@ -22,14 +22,15 @@ uint64_t lkd_guest_base;
+ 
+ #define LKD_USER_TOP 0x800000000000ull /* guest addresses are 47-bit */
+ 
+-#if !defined(__aarch64__)
+-#error "LKD usermem fault recovery is implemented for arm64 only"
++#if !defined(__aarch64__) && !defined(__x86_64__)
++#error "LKD usermem fault recovery is implemented for arm64 and x86_64 only"
+ #endif
+ 
+ extern int lkd_uc_copy(void *dst, const void *src, size_t n);
+ extern const char lkd_uc_copy_begin[], lkd_uc_copy_end[];
+ extern int lkd_uc_cas32(uint32_t *p, uint32_t *expected, uint32_t desired);
+ 
++#if defined(__aarch64__)
+ __asm__(
+     ".text\n"
+     ".p2align 4\n"
+@@ -72,6 +73,91 @@ __asm__(
+     "    ret\n"
+     "_lkd_uc_copy_end:\n"
+ );
++#elif defined(__x86_64__)
++__asm__(
++    ".text\n"
++    ".p2align 4\n"
++    ".globl _lkd_uc_copy\n"
++    ".globl _lkd_uc_copy_begin\n"
++    ".globl _lkd_uc_copy_end\n"
++    /* int lkd_uc_copy(void *dst=%rdi, const void *src=%rsi, size_t n=%rdx): leaf, never touches %rsp.
++     * Fast GPR paths for common small syscall structs (1/4/8/16/<=64 bytes) avoid rep movs microcode startup. */
++    "_lkd_uc_copy:\n"
++    "_lkd_uc_copy_begin:\n"
++    "    cmpq $8, %rdx\n"
++    "    ja 1f\n"
++    "    cmpq $4, %rdx\n"
++    "    jne 0f\n"
++    "    movl (%rsi), %eax\n"
++    "    movl %eax, (%rdi)\n"
++    "    xorl %eax, %eax\n"
++    "    ret\n"
++    "0:  cmpq $8, %rdx\n"
++    "    jne 5f\n"
++    "    movq (%rsi), %rax\n"
++    "    movq %rax, (%rdi)\n"
++    "    xorl %eax, %eax\n"
++    "    ret\n"
++    "5:  cmpq $1, %rdx\n"
++    "    jne 3f\n"
++    "    movb (%rsi), %al\n"
++    "    movb %al, (%rdi)\n"
++    "    xorl %eax, %eax\n"
++    "    ret\n"
++    "1:  cmpq $16, %rdx\n"
++    "    jne 6f\n"
++    "    movq (%rsi), %rax\n"
++    "    movq 8(%rsi), %rcx\n"
++    "    movq %rax, (%rdi)\n"
++    "    movq %rcx, 8(%rdi)\n"
++    "    xorl %eax, %eax\n"
++    "    ret\n"
++    "6:  cmpq $64, %rdx\n"
++    "    ja 4f\n"
++    "    movq %rdx, %rcx\n"
++    "    shrq $3, %rcx\n"
++    "7:  movq (%rsi), %rax\n"
++    "    movq %rax, (%rdi)\n"
++    "    addq $8, %rsi\n"
++    "    addq $8, %rdi\n"
++    "    decq %rcx\n"
++    "    jnz 7b\n"
++    "    andq $7, %rdx\n"
++    "    jz 9f\n"
++    "3:  testq %rdx, %rdx\n"
++    "    jz 9f\n"
++    "8:  movb (%rsi), %al\n"
++    "    movb %al, (%rdi)\n"
++    "    incq %rsi\n"
++    "    incq %rdi\n"
++    "    decq %rdx\n"
++    "    jnz 8b\n"
++    "9:  xorl %eax, %eax\n"
++    "    ret\n"
++    "4:  movq %rdx, %rcx\n"
++    "    shrq $3, %rcx\n"
++    "    cld\n"
++    "    rep movsq\n"
++    "    movq %rdx, %rcx\n"
++    "    andq $7, %rcx\n"
++    "    rep movsb\n"
++    "    xorl %eax, %eax\n"
++    "    ret\n"
++    /* int lkd_uc_cas32(uint32_t *p=%rdi, uint32_t *expected=%rsi, uint32_t desired=%edx): leaf, never touches %rsp. */
++    ".p2align 4\n"
++    ".globl _lkd_uc_cas32\n"
++    "_lkd_uc_cas32:\n"
++    "    movl (%rsi), %eax\n"
++    "    lock cmpxchgl %edx, (%rdi)\n"
++    "    jne 2f\n"
++    "    xorl %eax, %eax\n"
++    "    ret\n"
++    "2:  movl %eax, (%rsi)\n"
++    "    movl $1, %eax\n"
++    "    ret\n"
++    "_lkd_uc_copy_end:\n"
++);
++#endif
+ 
+ /* The range check is lkd_mm_check_range (weak in stubs_mm.c, strong in the mm module). Tests of core
+  * that use raw host memory as guest memory replace it, see lkd_usermem_set_check_fn. */
+@@ -90,6 +176,7 @@ static inline int check_range(uint64_t gva, size_t len, int need_write)
+ int lkd_fault_try_recover(void *ctx)
+ {
+     ucontext_t *uc = ctx;
++#if defined(__aarch64__)
+     uintptr_t pc = (uintptr_t)arm_thread_state64_get_pc(uc->uc_mcontext->__ss);
+     if (pc >= (uintptr_t)lkd_uc_copy_begin && pc < (uintptr_t)lkd_uc_copy_end) {
+         /* A store into a page whose write permission mm removed because it holds translated code
+@@ -113,6 +200,26 @@ int lkd_fault_try_recover(void *ctx)
+         uc->uc_mcontext->__ss.__x[0] = (uint64_t)-1;
+         return 1;
+     }
++#elif defined(__x86_64__)
++    uintptr_t pc = (uintptr_t)uc->uc_mcontext->__ss.__rip;
++    if (pc >= (uintptr_t)lkd_uc_copy_begin && pc < (uintptr_t)lkd_uc_copy_end) {
++        uint16_t trapno = uc->uc_mcontext->__es.__trapno;
++        uint32_t err = uc->uc_mcontext->__es.__err;
++        uint64_t far = uc->uc_mcontext->__es.__faultvaddr;
++        int is_write = (err & 2u) != 0; /* x86 #PF error code bit 1 = W/R */
++        if (trapno == 14 && is_write && lkd_mm_code_write_fault(lkd_h2g((const void *)(uintptr_t)far)) == 1)
++            return 1;
++        if (trapno == 14) {
++            int g = lkd_mm_guard_fault(lkd_h2g((const void *)(uintptr_t)far), is_write, NULL);
++            if (g == 1 || g == 2) return 1;
++        }
++        uint64_t rsp = uc->uc_mcontext->__ss.__rsp;
++        uc->uc_mcontext->__ss.__rip = *(const uint64_t *)(uintptr_t)rsp;
++        uc->uc_mcontext->__ss.__rsp = rsp + 8;
++        uc->uc_mcontext->__ss.__rax = (uint64_t)-1;
++        return 1;
++    }
++#endif
+     return 0;
+ }
+ 
+diff --git a/lkd/src/include/task.h b/lkd/src/include/task.h
+index a27a055..471a23c 100644
+--- a/lkd/src/include/task.h
++++ b/lkd/src/include/task.h
+@@ -145,6 +145,14 @@ struct lkd_task {
+ 
+     struct lkd_ptrace_task ptrace; /* ptrace link, see ptrace.h */
+     int exit_code;                 /* argument of sys_exit for this thread */
++
++    /* Appended at end to preserve ABI offsets of existing fields:
++     * Private futex ulock word (sig/futex.c): bits 0..30 = waking vec+1, bit 31 = parked, high 32 = sig ring. */
++    _Atomic uint64_t priv_fx_word;
++    /* Per-task thread_rusage 1 ms cache (task/sys.c): safe across worker-pool inline execution. */
++    int64_t rusage_at;
++    struct lx_timeval rusage_utime;
++    struct lx_timeval rusage_stime;
+ };
+ 
+ /* ---- Registry snapshots (readable for any process of the family) ------------------------------- */
+diff --git a/lkd/src/mm/mm.c b/lkd/src/mm/mm.c
+index e5271d6..240fc37 100644
+--- a/lkd/src/mm/mm.c
++++ b/lkd/src/mm/mm.c
+@@ -13,6 +13,68 @@
+ static _Atomic uint64_t id_counter;
+ static uint64_t new_identity(void) { return ((uint64_t)getpid() << 24) | (atomic_fetch_add(&id_counter, 1) + 1); }
+ 
++static lkd_mm_shadow_ops g_shadow_ops;
++static int g_shadow_suppress;
++
++void lkd_mm_set_shadow_ops(const lkd_mm_shadow_ops *ops)
++{
++    memset(&g_shadow_ops, 0, sizeof g_shadow_ops);
++    if (!ops || ops->size < offsetof(lkd_mm_shadow_ops, on_unmap) + sizeof(ops->on_unmap)) return;
++    size_t n = ops->size < sizeof g_shadow_ops ? ops->size : sizeof g_shadow_ops;
++    memcpy(&g_shadow_ops, ops, n);
++    g_shadow_ops.size = sizeof g_shadow_ops;
++}
++
++void mm_shadow_map(uint64_t gva, uint64_t len, uint32_t prot)
++{
++    if (!g_shadow_suppress && len && g_shadow_ops.on_map)
++        g_shadow_ops.on_map(gva, mm_h(gva), len, prot);
++}
++
++void mm_shadow_protect(uint64_t gva, uint64_t len, uint32_t prot)
++{
++    if (!g_shadow_suppress && len && g_shadow_ops.on_protect)
++        g_shadow_ops.on_protect(gva, len, prot);
++}
++
++void mm_shadow_unmap(uint64_t gva, uint64_t len)
++{
++    if (!g_shadow_suppress && len && g_shadow_ops.on_unmap)
++        g_shadow_ops.on_unmap(gva, len);
++}
++
++int lkd_mm_query_vma(lkd_task *t, uint64_t gva, uint64_t *start, uint64_t *end, uint32_t *prot)
++{
++    lkd_mm *mm = mm_of(t);
++    if (!mm) return -LX_ENOENT;
++    mrw_rdlock(&mm->vlock);
++    mm_vma *v = vt_find(&mm->vt, gva);
++    int r = v ? 0 : -LX_ENOENT;
++    if (v) {
++        if (start) *start = v->start;
++        if (end) *end = v->end;
++        if (prot) *prot = v->prot;
++    }
++    mrw_rdunlock(&mm->vlock);
++    return r;
++}
++
++int lkd_mm_for_each_vma(lkd_task *t,
++                        int (*cb)(uint64_t gva, void *hva, uint64_t len, uint32_t prot, void *ctx),
++                        void *ctx)
++{
++    lkd_mm *mm = mm_of(t);
++    if (!mm || !cb) return 0;
++    mrw_rdlock(&mm->vlock);
++    int r = 0;
++    for (mm_vma *v = vt_first(&mm->vt); v; v = vt_next(&mm->vt, v)) {
++        r = cb(v->start, mm_h(v->start), v->end - v->start, v->prot, ctx);
++        if (r) break;
++    }
++    mrw_rdunlock(&mm->vlock);
++    return r;
++}
++
+ void mm_lock(lkd_mm *mm) { pthread_mutex_lock(&mm->lock); }
+ void mm_unlock(lkd_mm *mm) { pthread_mutex_unlock(&mm->lock); }
+ _Atomic uint64_t *mm_guard_gen_of(lkd_mm *mm, uint64_t hp)
+@@ -33,11 +95,13 @@ void mm_guard_gen_bump(lkd_mm *mm, uint64_t s, uint64_t e)
+ void mm_wlock(lkd_mm *mm)
+ {
+     mrw_wrlock(&mm->vlock);
++    atomic_fetch_add_explicit(&mm->vma_seq, 1, memory_order_release);
+     mm_guard_gen_bump_all(mm);
+ }
+ void mm_wunlock(lkd_mm *mm)
+ {
+     mm_guard_gen_bump_all(mm);
++    atomic_fetch_add_explicit(&mm->vma_seq, 1, memory_order_release);
+     mrw_wrunlock(&mm->vlock);
+ }
+ /* The same for a change confined to [s, e): only the generations of its host pages move, so the load stubs of other
+@@ -45,15 +109,25 @@ void mm_wunlock(lkd_mm *mm)
+ void mm_wlock_range(lkd_mm *mm, uint64_t s, uint64_t e)
+ {
+     mrw_wrlock(&mm->vlock);
++    atomic_fetch_add_explicit(&mm->vma_seq, 1, memory_order_release);
+     mm_guard_gen_bump(mm, s, e);
+ }
+ void mm_wunlock_range(lkd_mm *mm, uint64_t s, uint64_t e)
+ {
+     mm_guard_gen_bump(mm, s, e);
++    atomic_fetch_add_explicit(&mm->vma_seq, 1, memory_order_release);
++    mrw_wrunlock(&mm->vlock);
++}
++void mm_wlock_same(lkd_mm *mm)
++{
++    mrw_wrlock(&mm->vlock);
++    atomic_fetch_add_explicit(&mm->vma_seq, 1, memory_order_release);
++}
++void mm_wunlock_same(lkd_mm *mm)
++{
++    atomic_fetch_add_explicit(&mm->vma_seq, 1, memory_order_release);
+     mrw_wrunlock(&mm->vlock);
+ }
+-void mm_wlock_same(lkd_mm *mm) { mrw_wrlock(&mm->vlock); }
+-void mm_wunlock_same(lkd_mm *mm) { mrw_wrunlock(&mm->vlock); }
+ lkd_mm *mm_of(lkd_task *t) { return t ? t->mm : NULL; }
+ 
+ int mm_capable(lkd_task *t, int cap)
+@@ -382,7 +456,7 @@ int mm_page_guarded(lkd_mm *mm, uint64_t p)
+         if (v->prot & (LX_PROT_READ | LX_PROT_WRITE | LX_PROT_EXEC)) acc = 1; else none = 1;
+     }
+     if (!(none && acc)) return 0;
+-    atomic_store_explicit(&mm_any_guarded, 1, memory_order_relaxed);
++    atomic_store_explicit(&mm_any_guarded, 1, memory_order_release);
+     return 1;
+ }
+ 
+@@ -520,7 +594,10 @@ int mm_discard_range(lkd_mm *mm, const mm_vma *v, uint64_t s, uint64_t e)
+         if (fill_end > ie) fill_end = ie;
+         if (fill_end > is && !(r = mm_temp_access(mm, is, fill_end, 1))) r = mm_fill(mm, v, is, fill_end);
+     }
+-    if (!r && fill_end < ie) r = mm_host_reset(fill_end, ie - fill_end);
++    if (!r && fill_end < ie) {
++        mm_shadow_unmap(fill_end, ie - fill_end);
++        r = mm_host_reset(fill_end, ie - fill_end);
++    }
+     return r;
+ }
+ 
+@@ -583,6 +660,7 @@ int mm_unmap_locked(lkd_mm *mm, uint64_t start, uint64_t end, struct mm_inval *i
+             if (HP_DOWN(v->end - 1) >= pg_hi) was_hi = 1;
+         }
+         if (v->prot & LX_PROT_EXEC) mm_inval_add(iv, v->start, v->end);
++        mm_shadow_unmap(v->start, v->end - v->start);
+         if (v->vflags & VF_LOCKED) {
+             mm->locked_bytes -= v->end - v->start;
+             munlock(mm_h(HP_DOWN(v->start)), HP_UP(v->end) - HP_DOWN(v->start));
+@@ -830,6 +908,7 @@ int64_t mm_map_locked(lkd_mm *mm, struct mm_mapreq *rq, struct mm_inval *iv)
+     mm_merge_around(mm, s, e);
+     mm_host_refresh(mm, s, e);
+     if (!hostshared) mm_watch_unlock();
++    mm_shadow_map(s, e - s, rq->prot);
+     if (rq->prot & LX_PROT_EXEC) mm_inval_add(iv, s, e);
+     return (int64_t)s;
+ }
+@@ -865,15 +944,18 @@ int mm_protect_locked(lkd_mm *mm, uint64_t start, uint64_t end, uint32_t prot, s
+             if ((err = mm_split(mm, cur)) || (err = mm_split(mm, pe))) break;
+             v = vt_find(&mm->vt, cur);
+             if ((v->prot | prot) & LX_PROT_EXEC) mm_inval_add(iv, cur, pe);
++            mm_wlock_range(mm, cur, pe);
+             vt_account(&mm->vt, v, -1);
+             v->prot = prot;
+             vt_account(&mm->vt, v, 1);
++            mm_wunlock_range(mm, cur, pe);
+         }
+         cur = pe;
+     }
+     if (cur > start) {
+         mm_merge_around(mm, start, cur);
+         mm_host_refresh(mm, start, cur);
++        mm_shadow_protect(start, cur - start, prot);
+     }
+     return err;
+ }
+@@ -1025,16 +1107,70 @@ int mm_check_range_mm(lkd_mm *mm, uint64_t gva, uint64_t len, int need_write, in
+  * guest memory managed here and is not checked either. */
+ int lkd_mm_check_range(uint64_t gva, size_t len, int need_write)
+ {
++    if (len == 0) return 0;
+     lkd_task *t = lkd_current();
+     lkd_mm *mm = t ? t->mm : NULL;
+     if (!mm) return 0;
+-    if (mm_win.identity && (gva + len <= mm_win.g_lo || gva >= mm_win.g_hi)) return 0;
+-    int r = mm_check_range_mm(mm, gva, len, need_write, 0);
+-    if (!r) mm_guard_open_range(mm, gva, len, need_write);
+-    if (r || !need_write || !len) return r;
++    uint64_t end = gva + len;
++    if (end < gva) return -LX_EFAULT;
++    if (mm_win.identity && (end <= mm_win.g_lo || gva >= mm_win.g_hi)) return 0;
++
++    static _Thread_local struct {
++        uint64_t mm_id, seq, start, end;
++        uint32_t prot;
++    } vcache[4];
++    static _Thread_local unsigned vcache_next;
++
++    int any_guarded = atomic_load_explicit(&mm_any_guarded, memory_order_acquire);
++    int any_watched = need_write ? atomic_load_explicit(&mm_any_watched, memory_order_acquire) : 0;
++    uint64_t seq = atomic_load_explicit(&mm->vma_seq, memory_order_acquire);
++    if (__builtin_expect(!(seq & 1) && !any_guarded && !any_watched, 1)) {
++        uint64_t mid = mm->identity;
++        for (int i = 0; i < 4; i++) {
++            if (vcache[i].mm_id == mid && vcache[i].seq == seq &&
++                gva >= vcache[i].start && end <= vcache[i].end) {
++                if (need_write ? (vcache[i].prot & LX_PROT_WRITE) : (vcache[i].prot != 0))
++                    return 0;
++                return -LX_EFAULT;
++            }
++        }
++    }
++
++    uint64_t c_start = 0, c_end = 0;
++    uint32_t c_prot = 0;
++    int single_vma = 0;
++    int r = 0;
++    mrw_rdlock(&mm->vlock);
++    uint64_t seq_locked = atomic_load_explicit(&mm->vma_seq, memory_order_relaxed);
++    uint64_t cur = gva;
++    while (cur < end) {
++        mm_vma *v = vt_find(&mm->vt, cur);
++        if (!v) { r = -LX_EFAULT; break; }
++        if (cur == gva && v->end >= end) {
++            c_start = v->start;
++            c_end = v->end;
++            c_prot = v->prot;
++            single_vma = 1;
++        }
++        if (need_write ? !(v->prot & LX_PROT_WRITE) : !v->prot) { r = -LX_EFAULT; break; }
++        cur = v->end;
++    }
++    mrw_rdunlock(&mm->vlock);
++    if (single_vma && !(seq_locked & 1)) {
++        unsigned slot = vcache_next++ & 3u;
++        vcache[slot].mm_id = mm->identity;
++        vcache[slot].seq = seq_locked;
++        vcache[slot].start = c_start;
++        vcache[slot].end = c_end;
++        vcache[slot].prot = c_prot;
++    }
++    if (r) return r;
++    if (atomic_load_explicit(&mm_any_guarded, memory_order_acquire))
++        mm_guard_open_range(mm, gva, len, need_write);
++    if (!need_write || !atomic_load_explicit(&mm_any_watched, memory_order_acquire)) return 0;
+     /* An LKD write into a page that holds translated code: drop the translations and make the page
+      * writable before the copy (the same path as a guest store, lkd_mm_code_write_fault). */
+-    for (uint64_t p = HP_DOWN(gva); p < gva + len; p += mm_hps)
++    for (uint64_t p = HP_DOWN(gva); p < end; p += mm_hps)
+         if (mm_watched(p)) mm_unwatch_for_write(mm, p > gva ? p : gva, 1, NULL);
+     return 0;
+ }
+@@ -1546,6 +1682,7 @@ void lkd_mm_fork_child(lkd_task *t)
+      * the VMA lock is one word: its waiters' counts go with their threads. */
+     mm_watch_fork_child();
+     atomic_store(&mm->vlock.w, 0);
++    atomic_store_explicit(&mm->vma_seq, (atomic_load(&mm->vma_seq) + 2) & ~1ull, memory_order_release);
+     lkd_fork_reinit_mutex(&mm->lock, 0);
+     atomic_store(&mm->refs, 1);
+     mm->identity = new_identity();
+@@ -1553,6 +1690,7 @@ void lkd_mm_fork_child(lkd_task *t)
+     mm->locked_bytes = 0;
+     mm_win.owner = mm;
+     struct mm_inval iv = { 0 };
++    g_shadow_suppress = 1;
+     mm_lock(mm);
+     mm_shm_fork_child(mm);
+     for (mm_vma *v = vt_first(&mm->vt); v;) {
+@@ -1575,6 +1713,7 @@ void lkd_mm_fork_child(lkd_task *t)
+     mm_watch_clear_all();
+     for (mm_vma *v = vt_first(&mm->vt); v; v = vt_next(&mm->vt, v)) mm_host_refresh(mm, v->start, v->end);
+     mm_unlock(mm);
++    g_shadow_suppress = 0;
+     iv.n = 0; /* the child has no translated code of its own yet */
+     mm_remote_fork_child();
+ }
+diff --git a/lkd/src/mm/mm_priv.h b/lkd/src/mm/mm_priv.h
+index b56b02e..e55f5d6 100644
+--- a/lkd/src/mm/mm_priv.h
++++ b/lkd/src/mm/mm_priv.h
+@@ -226,6 +226,7 @@ struct lkd_mm {
+     _Atomic int refs;
+     pthread_mutex_t lock;        /* mmap_lock, LKD_RANK_MM */
+     mm_rwlock vlock;             /* VMA leaf lock, LKD_RANK_VMA: tree readers vs writers */
++    _Atomic uint64_t vma_seq;    /* even when stable, odd while VMA tree/prots mutate (per-thread cache validation) */
+     /* What the engine caches about a guarded host page (lkd_mm_guard_aliases) is valid while the generation of that
+      * page keeps the value read with the cache. It changes when a protection in the page may have changed
+      * (mm_host_refresh over it), and for every page when a mapping may have (mm_wlock, mm_wunlock). One counter per
+@@ -267,6 +268,11 @@ void mm_inval_add(struct mm_inval *iv, uint64_t s, uint64_t e);
+ void mm_inval_flush(struct mm_inval *iv);
+ void mm_invalidate(uint64_t s, uint64_t len); /* ops->invalidate_code */
+ 
++/* Shadow NPT/HVF notifications (mm.c, registered via lkd_mm_set_shadow_ops). */
++void mm_shadow_map(uint64_t gva, uint64_t len, uint32_t prot);
++void mm_shadow_protect(uint64_t gva, uint64_t len, uint32_t prot);
++void mm_shadow_unmap(uint64_t gva, uint64_t len);
++
+ /* ---- window.c ---------------------------------------------------------------------------------- */
+ int mm_window_reserve(uint64_t want_host_base, uint64_t size, int identity);
+ void *mm_h(uint64_t g);                                      /* host pointer of guest address */
+@@ -312,6 +318,7 @@ int mm_host_refresh(lkd_mm *mm, uint64_t start, uint64_t end);  /* re-apply I2 o
+ int mm_page_union(lkd_mm *mm, uint64_t p);                      /* I2: union of the sub-pages' rights (VMA lock held) */
+ int mm_page_guarded(lkd_mm *mm, uint64_t p);                    /* guarded host page, see mm.c (VMA lock held) */
+ extern _Atomic int mm_any_guarded;
++extern _Atomic int mm_any_watched;
+ void mm_guard_open_range(lkd_mm *mm, uint64_t gva, uint64_t len, int write); /* LKD copies: open the guarded pages of the range */
+ void mm_host_cleanup(lkd_mm *mm, uint64_t start, uint64_t end); /* I1/I2 after VMAs left [start,end) */
+ int mm_fill(lkd_mm *mm, const mm_vma *v, uint64_t s, uint64_t e); /* zero or file content into [s,e) */
+diff --git a/lkd/src/mm/remap.c b/lkd/src/mm/remap.c
+index 597272e..e314fb8 100644
+--- a/lkd/src/mm/remap.c
++++ b/lkd/src/mm/remap.c
+@@ -75,6 +75,7 @@ static int expand(lkd_mm *mm, mm_vma *v, uint64_t delta, struct mm_inval *iv)
+         mm_wunlock_range(mm, v->start, e);
+         if (v->vflags & VF_LOCKED) mm->locked_bytes += delta;
+         mm_host_refresh(mm, s, e);
++        mm_shadow_map(s, e - s, v->prot);
+         return 0;
+     }
+     struct mm_mapreq rq = {
+@@ -153,6 +154,7 @@ static int64_t move_vma(lkd_task *t, lkd_mm *mm, mm_vma *v, uint64_t addr, uint6
+     }
+     mm_vma *nv = mm_vma_clone(v);
+     if (!nv) return -LX_ENOMEM;
++    uint32_t vprot = v->prot;
+     nv->start = nw;
+     nv->end = nw + new_len;
+     if (nv->bk) nv->pgoff = v->pgoff + (addr - v->start);
+@@ -214,11 +216,13 @@ static int64_t move_vma(lkd_task *t, lkd_mm *mm, mm_vma *v, uint64_t addr, uint6
+         }
+         mm_merge_around(mm, addr, addr + old_len);
+         mm_host_refresh(mm, addr, addr + old_len);
++        if (!hs) mm_shadow_map(addr, old_len, vprot);
+     } else {
+         mm_unmap_locked(mm, addr, addr + old_len, iv);
+     }
+     mm_merge_around(mm, nw, nw + new_len);
+     mm_host_refresh(mm, nw, nw + new_len);
++    mm_shadow_map(nw, new_len, vprot);
+     return (int64_t)nw;
+ }
+ 
+diff --git a/lkd/src/mm/sys.c b/lkd/src/mm/sys.c
+index 5319f29..e7697fd 100644
+--- a/lkd/src/mm/sys.c
++++ b/lkd/src/mm/sys.c
+@@ -416,10 +416,12 @@ static int behavior_valid(int b)
+  * read the file again (zap_page_range_single). Whole host pages with no other VMA get fresh memory. */
+ static int discard(lkd_mm *mm, mm_vma *v, uint64_t s, uint64_t e)
+ {
++    uint32_t prot = v->prot;
+     mm_watch_lock();
+     int r = mm_discard_range(mm, v, s, e);
+     int r2 = mm_host_refresh(mm, s, e);
+     mm_watch_unlock();
++    if (!r && !r2) mm_shadow_map(s, e - s, prot);
+     return r ? r : r2;
+ }
+ 
+diff --git a/lkd/src/mm/watch.c b/lkd/src/mm/watch.c
+index bdc8e30..d04dc3d 100644
+--- a/lkd/src/mm/watch.c
++++ b/lkd/src/mm/watch.c
+@@ -37,6 +37,7 @@ static _Atomic uint64_t *wbits;
+ static uint64_t wbits_bytes;
+ static pthread_mutex_t wlk;
+ static int wlk_ready;
++_Atomic int mm_any_watched;
+ 
+ static void wlk_init(void)
+ {
+@@ -54,6 +55,7 @@ void mm_watch_fork_child(void)
+ {
+     lkd_fork_reinit_mutex(&wlk, 1);
+     wlk_ready = 1;
++    atomic_store_explicit(&mm_any_watched, 0, memory_order_release);
+ }
+ 
+ void mm_watch_lock(void) { if (wlk_ready) pthread_mutex_lock(&wlk); }
+@@ -91,7 +93,9 @@ int mm_watched(uint64_t p)
+ static int set_bit(uint64_t p)
+ {
+     uint64_t i = idx(p), m = 1ull << (i & 63);
+-    return (atomic_fetch_or(&wbits[i >> 6], m) & m) != 0;
++    int prev = (atomic_fetch_or(&wbits[i >> 6], m) & m) != 0;
++    if (!prev) atomic_store_explicit(&mm_any_watched, 1, memory_order_release);
++    return prev;
+ }
+ 
+ int mm_unwatch_bit(uint64_t p)
+@@ -149,6 +153,7 @@ uint64_t mm_next_watched(uint64_t p, uint64_t q)
+ /* Drop every watch (fork child, exec): a fresh zero bitmap at the same address. */
+ void mm_watch_clear_all(void)
+ {
++    atomic_store_explicit(&mm_any_watched, 0, memory_order_release);
+     if (wbits) bitmap_map((void *)wbits);
+ }
+ 
+diff --git a/lkd/src/procfs/global.c b/lkd/src/procfs/global.c
+index 957dfae..5f7479b 100644
+--- a/lkd/src/procfs/global.c
++++ b/lkd/src/procfs/global.c
+@@ -166,14 +166,22 @@ static int cpuid_all(struct lkd_cpuid_regs R[NL])
+     return 0;
+ }
+ 
+-/* Cache levels from CPUID leaf 4 (deterministic cache parameters), the same numbers the guest reads. */
++/* Cache levels from CPUID leaf 4 (Intel) or leaf 0x8000001D (AMD TOPOEXT), same deterministic format. */
++int pf_cpuid_cache(uint32_t idx, int cpu, struct lkd_cpuid_regs *r)
++{
++    if (!pf_cpuid_available()) return -1;
++    if (pf_cpuid(4, idx, cpu, r) == 0 && (r->eax & 31) != 0) return 0;
++    if (pf_cpuid(0x8000001du, idx, cpu, r) == 0 && (r->eax & 31) != 0) return 0;
++    return -1;
++}
++
+ int pf_cache_count(void)
+ {
+     struct lkd_cpuid_regs r;
+     int n = 0;
+     if (!pf_cpuid_available()) return 0;
+     for (uint32_t i = 0; i < 16; i++) {
+-        if (pf_cpuid(4, i, 0, &r) != 0 || (r.eax & 31) == 0) break;
++        if (pf_cpuid_cache(i, 0, &r) != 0) break;
+         n++;
+     }
+     return n;
+@@ -211,11 +219,11 @@ static void render_cpuinfo(struct pbuf *b)
+     double hz = have_freq ? (double)r15.ecx * (double)r15.ebx / (double)r15.eax : 0;
+     uint32_t max_khz = pf_cpu_max_khz();
+ 
+-    /* cache size: the largest cache reported by leaf 4, in KB. */
++    /* cache size: the largest cache reported by leaf 4 (Intel) or 0x8000001D (AMD), in KB. */
+     uint64_t cache_kb = 0;
+     for (uint32_t i = 0; i < 16; i++) {
+         struct lkd_cpuid_regs c;
+-        if (pf_cpuid(4, i, 0, &c) != 0 || (c.eax & 31) == 0) break;
++        if (pf_cpuid_cache(i, 0, &c) != 0) break;
+         uint64_t sz = (uint64_t)((c.ebx >> 22) + 1) * (((c.ebx >> 12) & 0x3ff) + 1) * ((c.ebx & 0xfff) + 1) * ((uint64_t)c.ecx + 1);
+         if (sz / 1024 > cache_kb) cache_kb = sz / 1024;
+     }
+@@ -245,6 +253,7 @@ static void render_cpuinfo(struct pbuf *b)
+         if (flags.n) pb_write(b, flags.p, flags.n - 1);   /* "flags\t\t:" then " name" each: drop the trailing space */
+         pb_puts(b, "\nbugs\t\t:\n");
+         if (have_freq) pb_printf(b, "bogomips\t: %.2f\n", hz / 1e3 / 500.0);
++        else if (max_khz) pb_printf(b, "bogomips\t: %.2f\n", max_khz / 500.0);
+         pb_printf(b, "clflush size\t: %d\ncache_alignment\t: %d\n", clflush, clflush);
+         if (phys) pb_printf(b, "address sizes\t: %d bits physical, %d bits virtual\n", phys, virt);
+         pb_puts(b, "power management:\n\n");
+diff --git a/lkd/src/procfs/procfs_priv.h b/lkd/src/procfs/procfs_priv.h
+index df0471f..9886910 100644
+--- a/lkd/src/procfs/procfs_priv.h
++++ b/lkd/src/procfs/procfs_priv.h
+@@ -171,6 +171,7 @@ int pf_host_ncpu(void);
+ int64_t pf_boot_realtime_sec(void);          /* kern.boottime */
+ int64_t pf_boot_ns(void);                    /* ns since boot (CLOCK_MONOTONIC_RAW, the guest BOOTTIME) */
+ int pf_cpuid(uint32_t leaf, uint32_t sub, int cpu, struct lkd_cpuid_regs *r);
++int pf_cpuid_cache(uint32_t idx, int cpu, struct lkd_cpuid_regs *r);
+ int pf_cpuid_available(void);
+ uint32_t pf_cpu_max_khz(void);               /* lkd_procfs_set_cpu_max_khz, 0 when unknown */
+ int pf_inotify_present(void);
+diff --git a/lkd/src/procfs/sysfs.c b/lkd/src/procfs/sysfs.c
+index 1a2e73c..d2b5fb3 100644
+--- a/lkd/src/procfs/sysfs.c
++++ b/lkd/src/procfs/sysfs.c
+@@ -196,7 +196,7 @@ int pf_sys_generate(const struct pf_node *n, struct pbuf *b)
+     }
+     case PK_CACHEF: {
+         struct lkd_cpuid_regs c;
+-        if (pf_cpuid(4, (uint32_t)n->cidx, n->cpu, &c) != 0 || (c.eax & 31) == 0) return -LX_ENOENT;
++        if (pf_cpuid_cache((uint32_t)n->cidx, n->cpu, &c) != 0) return -LX_ENOENT;
+         uint32_t type = c.eax & 31, level = (c.eax >> 5) & 7, share = ((c.eax >> 14) & 0xfff) + 1;
+         uint32_t line = (c.ebx & 0xfff) + 1, part = ((c.ebx >> 12) & 0x3ff) + 1, ways = (c.ebx >> 22) + 1, sets = c.ecx + 1;
+         uint64_t size = (uint64_t)line * part * ways * sets;
+diff --git a/lkd/src/sig/futex.c b/lkd/src/sig/futex.c
+index 60d54bc..cd9baff 100644
+--- a/lkd/src/sig/futex.c
++++ b/lkd/src/sig/futex.c
+@@ -7,12 +7,11 @@
+  *     (backing object and offset, equal in every process of the family). Its bucket locks are spin
+  *     words holding the holder's host pid; a waiter that finds the holder dead takes the lock over.
+  *     Zero-filled memory is an empty table, so the file needs no initialisation.
+- * A waiting thread owns one sleeper. Private-only waits sleep on the task's wake pipe (so
+- * lkd_task_wake, signals and kicks end them like every other LKD wait). A wait that involves a shared
+- * key sleeps with os_sync_wait_on_address(SHARED) on a 64-bit word of a sleeper slot in the shared
+- * file: wakers of any process set the low half, signal generation bumps the high half (sig_ring_futex),
+- * and the sleep is cut in 50 ms slices so that an interruption nobody rang (another module's
+- * lkd_task_wake) is still seen. */
++ * A waiting thread owns one sleeper. Private-only waits sleep with os_sync_wait_on_address(NONE)
++ * on the task's embedded priv_fx_word (bits 0..30 = waking vec+1, bit 31 = parked, high 32 = ring
++ * count bumped by lkd_sig_wake_hook/sig_ring_futex on signals, kicks, and lkd_task_wake). A wait
++ * that involves a shared key sleeps with os_sync_wait_on_address(SHARED) on a 64-bit word of a
++ * sleeper slot in the shared file, sliced at 50 ms as a backstop for cross-module wakes. */
+ #include <fcntl.h>
+ #include <os/lock.h>
+ #include <os/os_sync_wait_on_address.h>
+@@ -27,12 +26,18 @@
+ #include "sig_priv.h"
+ 
+ #define FX_NB 256
++#define FX_PRIV_NB 1024
+ #define FX_PRIV_ENTRIES 4096
++#define FX_PRIV_SHARDS 16
++#define FX_PRIV_PER_SHARD (FX_PRIV_ENTRIES / FX_PRIV_SHARDS)
+ #define FX_SHM_ENTRIES 8192
+ #define FX_SHM_SLEEPERS 2048
+ #define FX_SLICE_NS 50000000ll
++#define FX_MAX_TIMEOUT_NS 1000000000000ll
+ #define FX_WAITV_MAX 128
+ #define FX_ROBUST_LIMIT 2048
++#define FXW_VAL_MASK 0x7fffffffull
++#define FXW_PARKED   0x80000000ull
+ 
+ enum { FXS_QUEUED = 0, FXS_WOKEN = 1, FXS_OWNER = 2 };
+ 
+@@ -58,7 +63,7 @@ struct fx_entry {
+     uint64_t sleeper;        /* private table: host pointer; shared table: sleeper index + 1 */
+ };
+ 
+-struct fx_bucket { _Atomic uint32_t lock; uint32_t head, tail, count; };
++struct fx_bucket { _Atomic uint32_t lock; _Atomic uint32_t waiters; uint32_t head, tail, count; };
+ 
+ struct fx_shm {
+     struct fx_bucket b[FX_NB];
+@@ -68,23 +73,29 @@ struct fx_shm {
+     struct fx_sleeper s[FX_SHM_SLEEPERS];
+ };
+ 
++struct fx_priv_shard {
++    os_unfair_lock lock;
++    uint32_t free_head;
++    uint32_t bump;
++};
++
+ struct fx_priv {
+-    os_unfair_lock locks[FX_NB];
+-    struct fx_bucket b[FX_NB];
+-    os_unfair_lock alloc_lock;
+-    uint32_t ehint;
++    os_unfair_lock locks[FX_PRIV_NB];
++    struct fx_bucket b[FX_PRIV_NB];
++    struct fx_priv_shard shards[FX_PRIV_SHARDS];
+     struct fx_entry e[FX_PRIV_ENTRIES];
+ };
+ 
+ struct fx_tab {
+     int shared;
++    uint32_t nb;
+     struct fx_bucket *b;
+     struct fx_entry *e;
+     uint32_t ne;
+ };
+ 
+ static struct fx_priv g_priv;
+-static struct fx_tab g_ptab = { 0, g_priv.b, g_priv.e, FX_PRIV_ENTRIES };
++static struct fx_tab g_ptab = { 0, FX_PRIV_NB, g_priv.b, g_priv.e, FX_PRIV_ENTRIES };
+ static struct fx_shm *g_shm;
+ static struct fx_tab g_stab;
+ static pthread_mutex_t g_shm_lock = PTHREAD_MUTEX_INITIALIZER;
+@@ -128,6 +139,7 @@ static struct fx_tab *shm_tab(void)
+                     void *p = mmap(NULL, sizeof(struct fx_shm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                     if (p != MAP_FAILED) {
+                         g_stab.shared = 1;
++                        g_stab.nb = FX_NB;
+                         g_stab.b = ((struct fx_shm *)p)->b;
+                         g_stab.e = ((struct fx_shm *)p)->e;
+                         g_stab.ne = FX_SHM_ENTRIES;
+@@ -187,13 +199,13 @@ static void unlock2(struct fx_tab *T1, uint32_t b1, struct fx_tab *T2, uint32_t
+     if (!(T1 == T2 && b1 == b2)) bucket_unlock(T2, b2);
+ }
+ 
+-static uint32_t hash_key(const struct lkd_futex_key *k)
++static uint32_t hash_key(const struct fx_tab *T, const struct lkd_futex_key *k)
+ {
+     uint64_t h = k->a * 0x9e3779b97f4a7c15ull ^ (k->b >> 2) * 0xc2b2ae3d27d4eb4full ^ k->kind;
+     h ^= h >> 29;
+     h *= 0xbf58476d1ce4e5b9ull;
+     h ^= h >> 32;
+-    return (uint32_t)(h % FX_NB);
++    return (uint32_t)(h & (T->nb - 1));
+ }
+ 
+ static struct fx_tab *tab_for(const struct lkd_futex_key *k)
+@@ -203,39 +215,58 @@ static struct fx_tab *tab_for(const struct lkd_futex_key *k)
+ 
+ /* ---- entries and sleepers --------------------------------------------------------------------- */
+ 
+-static void alloc_lock(struct fx_tab *T)
+-{
+-    if (T->shared) spin_lock(&g_shm->alloc_lock);
+-    else os_unfair_lock_lock(&g_priv.alloc_lock);
+-}
+-static void alloc_unlock(struct fx_tab *T)
+-{
+-    if (T->shared) spin_unlock(&g_shm->alloc_lock);
+-    else os_unfair_lock_unlock(&g_priv.alloc_lock);
+-}
+-
+-static uint32_t entry_alloc(struct fx_tab *T)
++static uint32_t entry_alloc(struct fx_tab *T, uint32_t shard_hint)
+ {
+-    uint32_t *hint = T->shared ? &g_shm->ehint : &g_priv.ehint;
++    if (!T->shared) {
++        uint32_t s0 = shard_hint & (FX_PRIV_SHARDS - 1);
++        for (uint32_t k = 0; k < FX_PRIV_SHARDS; k++) {
++            uint32_t s = (s0 + k) & (FX_PRIV_SHARDS - 1);
++            struct fx_priv_shard *sh = &g_priv.shards[s];
++            os_unfair_lock_lock(&sh->lock);
++            uint32_t idx = sh->free_head;
++            if (idx) {
++                sh->free_head = g_priv.e[idx - 1].next;
++                os_unfair_lock_unlock(&sh->lock);
++                return idx;
++            }
++            if (sh->bump < FX_PRIV_PER_SHARD) {
++                idx = s * FX_PRIV_PER_SHARD + (sh->bump++) + 1;
++                os_unfair_lock_unlock(&sh->lock);
++                return idx;
++            }
++            os_unfair_lock_unlock(&sh->lock);
++        }
++        return 0;
++    }
+     uint32_t r = 0;
+-    alloc_lock(T);
++    spin_lock(&g_shm->alloc_lock);
+     for (uint32_t k = 0; k < T->ne; k++) {
+-        uint32_t i = (*hint + k) % T->ne;
++        uint32_t i = (g_shm->ehint + k) % T->ne;
+         if (!atomic_load(&T->e[i].used)) {
+             memset(&T->e[i], 0, sizeof T->e[i]);
+             atomic_store(&T->e[i].used, 1);
+-            *hint = (i + 1) % T->ne;
++            g_shm->ehint = (i + 1) % T->ne;
+             r = i + 1;
+             break;
+         }
+     }
+-    alloc_unlock(T);
++    spin_unlock(&g_shm->alloc_lock);
+     return r;
+ }
+ 
+ static void entry_free(struct fx_tab *T, uint32_t idx)
+ {
+-    if (idx) atomic_store(&T->e[idx - 1].used, 0);
++    if (!idx) return;
++    if (!T->shared) {
++        uint32_t s = (idx - 1) / FX_PRIV_PER_SHARD;
++        struct fx_priv_shard *sh = &g_priv.shards[s];
++        os_unfair_lock_lock(&sh->lock);
++        g_priv.e[idx - 1].next = sh->free_head;
++        sh->free_head = idx;
++        os_unfair_lock_unlock(&sh->lock);
++        return;
++    }
++    atomic_store(&T->e[idx - 1].used, 0);
+ }
+ 
+ static struct fx_sleeper *shm_sleeper_alloc(void)
+@@ -268,18 +299,28 @@ static struct fx_sleeper *sleeper_of(struct fx_tab *T, const struct fx_entry *e)
+     return (struct fx_sleeper *)(uintptr_t)e->sleeper;
+ }
+ 
++static inline _Atomic uint64_t *sleeper_word(struct fx_sleeper *s)
++{
++    return s->shared ? &s->word : &((lkd_task *)(uintptr_t)s->task)->priv_fx_word;
++}
++
+ /* Set the waking index (first waker wins) and wake the sleeper. Called with the entry's bucket lock
+  * held, which keeps a stack sleeper alive: its owner unqueues under the same lock before returning. */
+ static void sleeper_wake(struct fx_sleeper *s, uint32_t value)
+ {
+     if (!s) return;
+-    uint64_t w = atomic_load(&s->word);
++    _Atomic uint64_t *wp = sleeper_word(s);
++    uint64_t w = atomic_load_explicit(wp, memory_order_relaxed);
+     for (;;) {
+-        if ((uint32_t)w) return;
+-        if (atomic_compare_exchange_weak(&s->word, &w, (w & 0xffffffff00000000ull) | value)) break;
++        if (w & FXW_VAL_MASK) return;
++        uint64_t nw = (w & ~FXW_PARKED) | (uint64_t)(value & FXW_VAL_MASK);
++        if (atomic_compare_exchange_weak_explicit(wp, &w, nw, memory_order_release, memory_order_relaxed)) break;
++    }
++    if (w & FXW_PARKED) {
++        os_sync_wake_by_address_flags_t wf =
++            s->shared ? OS_SYNC_WAKE_BY_ADDRESS_SHARED : OS_SYNC_WAKE_BY_ADDRESS_NONE;
++        (void)os_sync_wake_by_address_any((void *)wp, 8, wf);
+     }
+-    if (s->shared) os_sync_wake_by_address_any((void *)&s->word, 8, OS_SYNC_WAKE_BY_ADDRESS_SHARED);
+-    else lkd_task_wake((lkd_task *)(uintptr_t)s->task);
+ }
+ 
+ /* ---- shared sleepers for other waits of the family (ntsync.c) ---------------------------------- */
+@@ -317,12 +358,17 @@ void sig_spin_unlock(_Atomic uint32_t *l) { spin_unlock(l); }
+ 
+ void sig_ring_futex(lkd_task *t)
+ {
++    if (!t) return;
++    uint64_t prev = atomic_fetch_add_explicit(&t->priv_fx_word, 1ull << 32, memory_order_seq_cst);
++    if (prev & FXW_PARKED)
++        (void)os_sync_wake_by_address_all((void *)&t->priv_fx_word, 8, OS_SYNC_WAKE_BY_ADDRESS_NONE);
+     struct sig_task *st = __atomic_load_n((struct sig_task **)&t->pending.queue, __ATOMIC_ACQUIRE);
+     if (!st) return;
+     struct fx_sleeper *s = atomic_load(&st->fx);
+     if (!s || !s->shared) return;
+-    atomic_fetch_add(&s->word, 1ull << 32);
+-    os_sync_wake_by_address_all((void *)&s->word, 8, OS_SYNC_WAKE_BY_ADDRESS_SHARED);
++    uint64_t sprev = atomic_fetch_add_explicit(&s->word, 1ull << 32, memory_order_seq_cst);
++    if (sprev & FXW_PARKED)
++        (void)os_sync_wake_by_address_all((void *)&s->word, 8, OS_SYNC_WAKE_BY_ADDRESS_SHARED);
+ }
+ 
+ /* lkd_task_wake (core) calls this after writing the wake pipe (request sig-1): a wake from any module
+@@ -354,6 +400,7 @@ static void list_remove(struct fx_tab *T, uint32_t idx)
+     else bk->tail = e->prev;
+     e->next = e->prev = 0;
+     if (bk->count) bk->count--;
++    atomic_fetch_sub_explicit(&bk->waiters, 1, memory_order_relaxed);
+ }
+ 
+ static int key_match(const struct fx_entry *e, const struct lkd_futex_key *k)
+@@ -412,30 +459,46 @@ static int fx_sleep(lkd_task *t, struct fx_sleeper *s, int64_t deadline)
+         sig_unlock(sp);
+         atomic_store(&st->fx, s);
+     }
++    _Atomic uint64_t *wp = sleeper_word(s);
++    os_sync_wait_on_address_flags_t wf =
++        s->shared ? OS_SYNC_WAIT_ON_ADDRESS_SHARED : OS_SYNC_WAIT_ON_ADDRESS_NONE;
+     int r;
+     for (;;) {
+-        uint64_t w = atomic_load(&s->word);
+-        if ((uint32_t)w) { r = 1; break; }
++        uint64_t w = atomic_load_explicit(wp, memory_order_acquire);
++        if (w & FXW_VAL_MASK) { r = 1; break; }
++        if (lkd_sig_interrupted(t)) { r = -1; break; }
++        int64_t left = -1;
++        if (deadline >= 0) {
++            int64_t now = lkd_host_mono_ns();
++            if (now >= deadline) { r = 0; break; }
++            left = deadline - now;
++        }
++        if (!(w & FXW_PARKED)) {
++            if (!atomic_compare_exchange_weak_explicit(wp, &w, w | FXW_PARKED,
++                                                       memory_order_seq_cst, memory_order_relaxed))
++                continue;
++            w |= FXW_PARKED;
++        }
++        /* Re-check after seq_cst publication of FXW_PARKED so a racing signal/wake is never missed. */
+         if (lkd_sig_interrupted(t)) { r = -1; break; }
+-        int64_t now = lkd_host_mono_ns();
+-        if (deadline >= 0 && now >= deadline) { r = 0; break; }
+         if (!s->shared) {
+-            int ms = -1;
+-            if (deadline >= 0) {
+-                int64_t left = deadline - now;
+-                ms = (int)((left + 999999) / 1000000);
++            if (left < 0) {
++                (void)os_sync_wait_on_address((void *)wp, w, 8, wf);
++            } else {
++                uint64_t ns = left > FX_MAX_TIMEOUT_NS ? (uint64_t)FX_MAX_TIMEOUT_NS : (uint64_t)left;
++                if (ns < 1) ns = 1;
++                (void)os_sync_wait_on_address_with_timeout((void *)wp, w, 8, wf,
++                                                           OS_CLOCK_MACH_ABSOLUTE_TIME, ns);
+             }
+-            struct pollfd p = { .fd = t->wake_rd, .events = POLLIN, .revents = 0 };
+-            int pr = poll(&p, 1, ms);
+-            if (pr > 0) { char buf[64]; while (read(t->wake_rd, buf, sizeof buf) > 0) { } }
+         } else {
+             int64_t slice = FX_SLICE_NS;
+-            if (deadline >= 0 && deadline - now < slice) slice = deadline - now;
++            if (left >= 0 && left < slice) slice = left;
+             if (slice < 1000) slice = 1000;
+-            (void)os_sync_wait_on_address_with_timeout((void *)&s->word, w, 8, OS_SYNC_WAIT_ON_ADDRESS_SHARED,
++            (void)os_sync_wait_on_address_with_timeout((void *)wp, w, 8, wf,
+                                                        OS_CLOCK_MACH_ABSOLUTE_TIME, (uint64_t)slice);
+         }
+     }
++    atomic_fetch_and_explicit(wp, ~FXW_PARKED, memory_order_relaxed);
+     if (st) atomic_store(&st->fx, NULL);
+     return r;
+ }
+@@ -478,7 +541,7 @@ static int64_t wait_multi(lkd_task *t, struct fx_w *w, int n, int64_t deadline)
+         if (e < 0) return e;
+         w[i].T = tab_for(&w[i].key);
+         if (!w[i].T) return -LX_ENOMEM;
+-        w[i].b = hash_key(&w[i].key);
++        w[i].b = hash_key(w[i].T, &w[i].key);
+         w[i].idx = 0;
+         any_shared |= w[i].T->shared;
+     }
+@@ -489,9 +552,9 @@ static int64_t wait_multi(lkd_task *t, struct fx_w *w, int n, int64_t deadline)
+         if (!s) return -LX_ENOMEM;
+         s->shared = 1;
+     } else {
+-        memset(&local, 0, sizeof local);
++        local.shared = 0;
+         s = &local;
+-        s->shared = 0;
++        atomic_fetch_and_explicit(&t->priv_fx_word, 0xffffffff00000000ull, memory_order_relaxed);
+     }
+     s->host_pid = (int32_t)mypid();
+     s->tid = t->tid;
+@@ -499,11 +562,15 @@ static int64_t wait_multi(lkd_task *t, struct fx_w *w, int n, int64_t deadline)
+ 
+     int64_t ret = 0;
+     int queued = 0;
++    uint32_t shard_hint = (uint32_t)t->tid;
+     for (int i = 0; i < n; i++) {
+-        uint32_t idx = entry_alloc(w[i].T);
++        uint32_t idx = entry_alloc(w[i].T, shard_hint);
+         if (!idx) { ret = -LX_ENOMEM; break; }
+         struct fx_entry *e = &w[i].T->e[idx - 1];
++        e->next = 0;
++        e->prev = 0;
+         e->key_kind = w[i].key.kind;
++        e->pi = 0;
+         e->key_a = w[i].key.a;
+         e->key_b = w[i].key.b;
+         e->bitset = w[i].bitset;
+@@ -513,11 +580,13 @@ static int64_t wait_multi(lkd_task *t, struct fx_w *w, int n, int64_t deadline)
+         e->host_pid = (int32_t)mypid();
+         e->sleeper = sleeper_ref(w[i].T, s);
+         e->state = FXS_QUEUED;
++        atomic_fetch_add_explicit(&w[i].T->b[w[i].b].waiters, 1, memory_order_seq_cst);
+         bucket_lock(w[i].T, w[i].b);
+         uint32_t cur;
+         int ge = get_word(w[i].uaddr, &cur);
+         if (ge < 0 || cur != w[i].val) {
+             bucket_unlock(w[i].T, w[i].b);
++            atomic_fetch_sub_explicit(&w[i].T->b[w[i].b].waiters, 1, memory_order_relaxed);
+             entry_free(w[i].T, idx);
+             ret = ge < 0 ? ge : -LX_EAGAIN;
+             break;
+@@ -533,7 +602,7 @@ static int64_t wait_multi(lkd_task *t, struct fx_w *w, int n, int64_t deadline)
+         (void)unqueue(w[i].T, w[i].idx);
+         entry_free(w[i].T, w[i].idx);
+     }
+-    uint32_t woke = (uint32_t)atomic_load(&s->word);
++    uint32_t woke = (uint32_t)(atomic_load_explicit(sleeper_word(s), memory_order_acquire) & FXW_VAL_MASK);
+     if (any_shared) atomic_store(&s->used, 0);
+     if (woke) return (int64_t)(woke - 1); /* a wake beats a timeout, a signal or a later mismatch */
+     if (ret) return ret;
+@@ -610,11 +679,13 @@ static int64_t do_wake(lkd_task *t, uint64_t uaddr, int private_hint, int nr, ui
+     if (strict && !nr) return 0;
+     struct fx_tab *T = tab_for(&k);
+     if (!T) return 0;
+-    uint32_t b = hash_key(&k);
+-    /* No unlocked "waiters pending" shortcut: a waiter reads the futex word before it is counted in the
+-     * bucket, so a waker that stores the word and then reads a zero count could miss a waiter that read
+-     * the old value (lost wake-up, MESURE: test_sig_futex mutex_contention hung about once in 20 runs).
+-     * Linux counts the waiter before reading the word (futex_q_lock: hb_waiters_inc then smp_mb). */
++    uint32_t b = hash_key(T, &k);
++    /* Lockless empty-bucket check paired with wait_multi's seq_cst waiters++ before get_word()
++     * (Linux futex_hb_waiters_pending): avoids taking the bucket lock when no waiter is pending. */
++    if (!T->shared) {
++        atomic_thread_fence(memory_order_seq_cst);
++        if (atomic_load_explicit(&T->b[b].waiters, memory_order_relaxed) == 0) return 0;
++    }
+     bucket_lock(T, b);
+     int r = wake_locked(T, b, &k, nr, bitset, 1);
+     bucket_unlock(T, b);
+@@ -631,7 +702,7 @@ static int64_t do_requeue(lkd_task *t, uint64_t u1, int ph1, uint64_t u2, int ph
+     if (e < 0) return e;
+     struct fx_tab *T1 = tab_for(&k1), *T2 = tab_for(&k2);
+     if (!T1 || !T2) return -LX_ENOMEM;
+-    uint32_t b1 = hash_key(&k1), b2 = hash_key(&k2);
++    uint32_t b1 = hash_key(T1, &k1), b2 = hash_key(T2, &k2);
+     lock2(T1, b1, T2, b2);
+     if (cmpval) {
+         uint32_t cur;
+@@ -653,6 +724,7 @@ static int64_t do_requeue(lkd_task *t, uint64_t u1, int ph1, uint64_t u2, int ph
+                 en->state = FXS_WOKEN;
+                 sleeper_wake(sleeper_of(T1, en), en->vec + 1);
+             } else {
++                atomic_fetch_add_explicit(&T2->b[b2].waiters, 1, memory_order_seq_cst);
+                 list_remove(T1, i);
+                 en->key_kind = k2.kind;
+                 en->key_a = k2.a;
+@@ -675,7 +747,7 @@ static int64_t do_wake_op(lkd_task *t, uint64_t u1, uint64_t u2, int ph, int nr_
+     if (e < 0) return e;
+     struct fx_tab *T1 = tab_for(&k1), *T2 = tab_for(&k2);
+     if (!T1 || !T2) return -LX_ENOMEM;
+-    uint32_t b1 = hash_key(&k1), b2 = hash_key(&k2);
++    uint32_t b1 = hash_key(T1, &k1), b2 = hash_key(T2, &k2);
+     unsigned op = (encoded & 0x70000000u) >> 28, cmp = (encoded & 0x0f000000u) >> 24;
+     int32_t oparg = (int32_t)((encoded & 0x00fff000u) << 8) >> 20;
+     int32_t cmparg = (int32_t)((encoded & 0x00000fffu) << 20) >> 20;
+@@ -742,7 +814,7 @@ static int64_t do_lock_pi(lkd_task *t, uint64_t uaddr, int ph, int64_t deadline,
+     if (e < 0) return e;
+     struct fx_tab *T = tab_for(&k);
+     if (!T) return -LX_ENOMEM;
+-    uint32_t b = hash_key(&k);
++    uint32_t b = hash_key(T, &k);
+     uint32_t tid = (uint32_t)t->tid;
+     for (;;) {
+         bucket_lock(T, b);
+@@ -773,15 +845,16 @@ static int64_t do_lock_pi(lkd_task *t, uint64_t uaddr, int ph, int64_t deadline,
+     /* queue as a PI waiter and sleep until the owner hands the lock over */
+     struct fx_sleeper local, *s;
+     if (T->shared) { s = shm_sleeper_alloc(); if (!s) return -LX_ENOMEM; s->shared = 1; }
+-    else { memset(&local, 0, sizeof local); s = &local; }
++    else { local.shared = 0; s = &local; }
+     s->host_pid = (int32_t)mypid();
+     s->tid = t->tid;
+     s->task = (uint64_t)(uintptr_t)t;
+-    uint32_t idx = entry_alloc(T);
++    uint32_t idx = entry_alloc(T, (uint32_t)t->tid);
+     if (!idx) { if (T->shared) atomic_store(&s->used, 0); return -LX_ENOMEM; }
+     struct fx_entry *en = &T->e[idx - 1];
++    en->next = en->prev = 0;
+     en->key_kind = k.kind; en->key_a = k.a; en->key_b = k.b;
+-    en->pi = 1; en->bitset = LX_FUTEX_BITSET_MATCH_ANY; en->uaddr = uaddr;
++    en->pi = 1; en->vec = 0; en->bitset = LX_FUTEX_BITSET_MATCH_ANY; en->uaddr = uaddr;
+     en->tid = t->tid; en->host_pid = (int32_t)mypid(); en->sleeper = sleeper_ref(T, s);
+     int64_t ret;
+     for (;;) {
+@@ -802,7 +875,8 @@ static int64_t do_lock_pi(lkd_task *t, uint64_t uaddr, int ph, int64_t deadline,
+             if (c != 0) { bucket_unlock(T, b); if (c < 0) { ret = c; break; } continue; }
+         }
+         en->state = FXS_QUEUED;
+-        atomic_store(&s->word, atomic_load(&s->word) & 0xffffffff00000000ull);
++        atomic_fetch_and_explicit(sleeper_word(s), 0xffffffff00000000ull, memory_order_relaxed);
++        atomic_fetch_add_explicit(&T->b[b].waiters, 1, memory_order_seq_cst);
+         list_append(T, b, idx);
+         bucket_unlock(T, b);
+         int r = fx_sleep(t, s, deadline);
+@@ -847,7 +921,7 @@ static int64_t do_unlock_pi(lkd_task *t, uint64_t uaddr, int ph)
+     if (e < 0) return e;
+     struct fx_tab *T = tab_for(&k);
+     if (!T) return -LX_ENOMEM;
+-    uint32_t b = hash_key(&k);
++    uint32_t b = hash_key(T, &k);
+     for (int tries = 0; tries < 1000; tries++) {
+         bucket_lock(T, b);
+         uint32_t uval;
+@@ -1016,7 +1090,151 @@ LKD_SYSCALL(futex_requeue)
+     return do_requeue(t, w[0].uaddr, w[0].private_hint, w[1].uaddr, w[1].private_hint, nr_wake, nr_requeue, &cmpval);
+ }
+ 
+-/* ---- API for task (futex.h) ------------------------------------------------------------------- */
++/* ---- API for task (futex.h) and engine fast-path (lkd.h) -------------------------------------- */
++
++void lkd_futex_preempt_wake(lkd_task *t)
++{
++    if (!t) return;
++    uint64_t prev = atomic_fetch_add_explicit(&t->priv_fx_word, 1ull << 32, memory_order_seq_cst);
++    if (prev & FXW_PARKED)
++        (void)os_sync_wake_by_address_all((void *)&t->priv_fx_word, 8, OS_SYNC_WAKE_BY_ADDRESS_NONE);
++}
++
++int64_t lkd_futex_try_short_wait(lkd_task *t, uint64_t uaddr, uint32_t val,
++                                 uint32_t bitset, uint64_t utime, int is_bitset,
++                                 int clockrt, uint64_t max_wait_ns,
++                                 const uint32_t *preempt_flag)
++{
++    if (!t) return -LX_EINVAL;
++    if (clockrt && !is_bitset) return -LX_ENOSYS;
++    int64_t deadline = -1;
++    if (utime) {
++        struct lx_timespec ts;
++        int e = read_ts(utime, &ts);
++        if (e < 0) return e;
++        if (!is_bitset) deadline = lkd_host_mono_ns() + ts_ns(&ts);
++        else deadline = abs_deadline(&ts, clockrt);
++    }
++    if (!bitset) return -LX_EINVAL;
++
++    struct lkd_futex_key k;
++    int e = fx_key(t, uaddr, 1, &k);
++    if (e < 0) return e;
++    if (k.kind != LKD_FK_PRIVATE) return LKD_FUTEX_SHORT_FALLBACK;
++
++    /* Unlocked EAGAIN fast-miss before allocating a queue entry or taking a bucket lock. */
++    uint32_t cur;
++    int ge = get_word(uaddr, &cur);
++    if (ge < 0) return ge;
++    if (cur != val) return -LX_EAGAIN;
++
++    if (lkd_sig_interrupted(t)) return LKD_FUTEX_SHORT_FALLBACK;
++    if (preempt_flag && __atomic_load_n(preempt_flag, __ATOMIC_SEQ_CST))
++        return LKD_FUTEX_SHORT_FALLBACK;
++
++    int64_t start_ns = lkd_host_mono_ns();
++    if (deadline >= 0 && start_ns >= deadline) return -LX_ETIMEDOUT;
++    if (max_wait_ns == 0) return LKD_FUTEX_SHORT_FALLBACK;
++
++    uint64_t clamped_wait = max_wait_ns > (uint64_t)FX_MAX_TIMEOUT_NS
++                                ? (uint64_t)FX_MAX_TIMEOUT_NS
++                                : max_wait_ns;
++    int64_t cap_deadline = start_ns + (int64_t)clamped_wait;
++    if (deadline >= 0 && deadline < cap_deadline) cap_deadline = deadline;
++
++    struct fx_tab *T = &g_ptab;
++    uint32_t b = hash_key(T, &k);
++    struct fx_sleeper local;
++    local.shared = 0;
++    local.host_pid = (int32_t)mypid();
++    local.tid = t->tid;
++    local.task = (uint64_t)(uintptr_t)t;
++
++    _Atomic uint64_t *wp = &t->priv_fx_word;
++    atomic_fetch_and_explicit(wp, 0xffffffff00000000ull, memory_order_relaxed);
++
++    uint32_t idx = entry_alloc(T, (uint32_t)t->tid);
++    if (!idx) return -LX_ENOMEM;
++    struct fx_entry *en = &T->e[idx - 1];
++    en->next = 0;
++    en->prev = 0;
++    en->key_kind = k.kind;
++    en->pi = 0;
++    en->key_a = k.a;
++    en->key_b = k.b;
++    en->bitset = bitset;
++    en->vec = 0;
++    en->uaddr = uaddr;
++    en->tid = t->tid;
++    en->host_pid = (int32_t)mypid();
++    en->sleeper = sleeper_ref(T, &local);
++    en->state = FXS_QUEUED;
++
++    atomic_fetch_add_explicit(&T->b[b].waiters, 1, memory_order_seq_cst);
++    bucket_lock(T, b);
++    ge = get_word(uaddr, &cur);
++    if (ge < 0 || cur != val) {
++        bucket_unlock(T, b);
++        atomic_fetch_sub_explicit(&T->b[b].waiters, 1, memory_order_relaxed);
++        entry_free(T, idx);
++        return ge < 0 ? ge : -LX_EAGAIN;
++    }
++    list_append(T, b, idx);
++    bucket_unlock(T, b);
++
++    int guest_timed_out = 0;
++    int done = 0;
++    if (cap_deadline - start_ns >= 2000) {
++        /* Brief pause spin (~0.8 us) to catch fast pingpong/worker handoffs with zero ulock syscall. */
++        for (unsigned spin = 0; spin < 64; spin++) {
++            uint64_t w = atomic_load_explicit(wp, memory_order_acquire);
++            if (w & FXW_VAL_MASK) { done = 1; break; }
++            if (lkd_sig_interrupted(t)) { done = 1; break; }
++            if (preempt_flag && __atomic_load_n(preempt_flag, __ATOMIC_ACQUIRE)) { done = 1; break; }
++#if defined(__x86_64__) || defined(__i386__)
++            __asm__ __volatile__("pause" ::: "memory");
++#elif defined(__aarch64__)
++            __asm__ __volatile__("yield" ::: "memory");
++#endif
++        }
++    }
++
++    if (!done) {
++        for (;;) {
++            uint64_t w = atomic_load_explicit(wp, memory_order_acquire);
++            if (w & FXW_VAL_MASK) break;
++            if (lkd_sig_interrupted(t)) break;
++            if (preempt_flag && __atomic_load_n(preempt_flag, __ATOMIC_ACQUIRE)) break;
++            int64_t now = lkd_host_mono_ns();
++            if (deadline >= 0 && now >= deadline) { guest_timed_out = 1; break; }
++            if (now >= cap_deadline) break;
++            int64_t left = cap_deadline - now;
++            if (!(w & FXW_PARKED)) {
++                if (!atomic_compare_exchange_weak_explicit(wp, &w, w | FXW_PARKED,
++                                                           memory_order_seq_cst, memory_order_relaxed))
++                    continue;
++                w |= FXW_PARKED;
++            }
++            /* Re-check after seq_cst publication of FXW_PARKED so a racing preempt/signal is never missed. */
++            if (preempt_flag && __atomic_load_n(preempt_flag, __ATOMIC_SEQ_CST)) break;
++            if (lkd_sig_interrupted(t)) break;
++            uint64_t ns = left > FX_MAX_TIMEOUT_NS ? (uint64_t)FX_MAX_TIMEOUT_NS : (uint64_t)left;
++            if (ns < 1) ns = 1;
++            (void)os_sync_wait_on_address_with_timeout((void *)wp, w, 8,
++                                                       OS_SYNC_WAIT_ON_ADDRESS_NONE,
++                                                       OS_CLOCK_MACH_ABSOLUTE_TIME, ns);
++        }
++        atomic_fetch_and_explicit(wp, ~FXW_PARKED, memory_order_relaxed);
++    }
++
++    (void)unqueue(T, idx);
++    entry_free(T, idx);
++    uint32_t woke = (uint32_t)(atomic_load_explicit(wp, memory_order_acquire) & FXW_VAL_MASK);
++    atomic_fetch_and_explicit(wp, 0xffffffff00000000ull, memory_order_relaxed);
++    if (woke) return 0;
++    if (guest_timed_out) return -LX_ETIMEDOUT;
++    return LKD_FUTEX_SHORT_FALLBACK;
++}
+ 
+ int lkd_futex_wake_addr(lkd_task *t, uint64_t gva, int nr, int private_hint)
+ {
+@@ -1042,7 +1260,7 @@ static int handle_death(lkd_task *t, uint64_t uaddr, int pi, int pending_op)
+             if (fx_key(t, uaddr, 0, &k) == 0) {
+                 struct fx_tab *T = tab_for(&k);
+                 if (T) {
+-                    uint32_t b = hash_key(&k);
++                    uint32_t b = hash_key(T, &k);
+                     bucket_lock(T, b);
+                     int err = 0;
+                     int done = pi_handoff_locked(T, b, &k, uaddr, uval, LX_FUTEX_OWNER_DIED, &err);
+diff --git a/lkd/src/sig/ntsync.c b/lkd/src/sig/ntsync.c
+index 6fbf681..741601c 100644
+--- a/lkd/src/sig/ntsync.c
++++ b/lkd/src/sig/ntsync.c
+@@ -527,15 +527,16 @@ static int64_t wait_objs(lkd_task *t, struct nt_file *dev, uint64_t arg, int all
+     if (a.alert && fd_object(t, (int)a.alert, &alert, &agen) < 0) return -LX_EINVAL;
+ 
+     int64_t deadline = -1;
+-    if (a.timeout != UINT64_MAX) {
++    if (a.timeout == 0) {
++        deadline = 0; /* immediate non-blocking poll */
++    } else if (a.timeout != UINT64_MAX) {
+         int64_t now = lkd_guest_clock_ns((a.flags & NT_WAIT_REALTIME) ? LX_CLOCK_REALTIME : LX_CLOCK_MONOTONIC);
+         int64_t left = a.timeout > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)a.timeout - now;
+         if (left < 0) left = 0;
+         deadline = left > INT64_MAX / 2 ? -1 : lkd_host_mono_ns() + left;
+     }
+ 
+-    struct fx_sleeper *sl = sig_shared_sleeper_get(t);
+-    if (!sl) return -LX_ENOMEM;
++    /* Fast path: validate and attempt immediate acquire without touching futex.shm sleeper pool. */
+     lock();
+     int64_t ret = 0;
+     for (uint32_t i = 0; i < a.count && !ret; i++) {
+@@ -549,10 +550,33 @@ static int64_t wait_objs(lkd_task *t, struct nt_file *dev, uint64_t arg, int all
+         if (!o || o->dev != dev->slot) ret = -LX_EINVAL;
+     }
+     if (!live(dev->slot, dev->gen, NT_DEV)) ret = -LX_EINVAL;
+-    if (ret) { unlock(); sig_shared_sleeper_put(sl); return ret; }
++    if (ret) { unlock(); return ret; }
+ 
+     uint32_t index = 0;
+     int32_t err = 0;
++    if (try_now(all, s, a.count, alert, a.owner, &index, &err)) {
++        unlock();
++        if (lkd_user_write(arg + offsetof(struct nt_wait_args, index), &index, sizeof index) < 0) return -LX_EFAULT;
++        return err;
++    }
++    if (deadline == 0 || (deadline > 0 && lkd_host_mono_ns() >= deadline)) { unlock(); return -LX_ETIMEDOUT; }
++    unlock();
++
++    /* Slow path: allocate shared sleeper outside g_nt->lock, then re-validate and re-check. */
++    struct fx_sleeper *sl = sig_shared_sleeper_get(t);
++    if (!sl) return -LX_ENOMEM;
++    lock();
++    for (uint32_t i = 0; i < a.count && !ret; i++) {
++        struct nt_obj *o = live(s[i], gen[i], 0);
++        if (!o || o->dev != dev->slot) ret = -LX_EINVAL;
++    }
++    if (!ret && alert) {
++        struct nt_obj *o = live(alert, agen, NT_EVENT);
++        if (!o || o->dev != dev->slot) ret = -LX_EINVAL;
++    }
++    if (!live(dev->slot, dev->gen, NT_DEV)) ret = -LX_EINVAL;
++    if (ret) { unlock(); sig_shared_sleeper_put(sl); return ret; }
++
+     if (try_now(all, s, a.count, alert, a.owner, &index, &err)) {
+         unlock();
+         sig_shared_sleeper_put(sl);
+diff --git a/lkd/src/task/clone.c b/lkd/src/task/clone.c
+index ad743aa..0d52ad5 100644
+--- a/lkd/src/task/clone.c
++++ b/lkd/src/task/clone.c
+@@ -98,6 +98,10 @@ void lkd_task_fork_child(lkd_task *t)
+     t->pdeathsig = 0;                               /* p->pdeath_signal = 0 */
+     t->restart.fn = NULL;
+     t->exit_signal_to_parent = (int32_t)(flags & CSIGNAL);
++    t->rusage_at = 0;
++    t->rusage_utime = (struct lx_timeval){ 0, 0 };
++    t->rusage_stime = (struct lx_timeval){ 0, 0 };
++    atomic_store_explicit(&t->priv_fx_word, 0, memory_order_relaxed);
+     atomic_fetch_and(&t->flags, ~(LKD_TF_EXITING | LKD_TF_EXEC | LKD_TF_IN_BLOCK));
+     fam_lock();
+     struct fam_proc *r = fam_proc_find(pid);
+diff --git a/lkd/src/task/sys.c b/lkd/src/task/sys.c
+index 8754713..3698abe 100644
+--- a/lkd/src/task/sys.c
++++ b/lkd/src/task/sys.c
+@@ -180,22 +180,32 @@ static int64_t host_maxrss_kib(void)
+  * call, 10.3 % in thread_info, about one core). Linux itself accounts these times per scheduler tick (4 ms at
+  * HZ=250), so a value up to a millisecond old is finer than what a Linux kernel reports. */
+ #define THREAD_RUSAGE_MAX_AGE_NS 1000000
+-static void thread_rusage(struct lx_rusage *ru)
++static void thread_rusage(lkd_task *t, struct lx_rusage *ru)
+ {
+-    static _Thread_local struct { int64_t at; struct lx_timeval utime, stime; } last;
+     memset(ru, 0, sizeof *ru);
+     int64_t now = lkd_host_mono_ns();
+-    if (!last.at || now - last.at >= THREAD_RUSAGE_MAX_AGE_NS) {
++    if (!t->rusage_at || now - t->rusage_at >= THREAD_RUSAGE_MAX_AGE_NS) {
+         thread_basic_info_data_t bi;
+         mach_msg_type_number_t cnt = THREAD_BASIC_INFO_COUNT;
+         if (thread_info(pthread_mach_thread_np(pthread_self()), THREAD_BASIC_INFO, (thread_info_t)&bi, &cnt) == KERN_SUCCESS) {
+-            last.utime.tv_sec = bi.user_time.seconds; last.utime.tv_usec = bi.user_time.microseconds;
+-            last.stime.tv_sec = bi.system_time.seconds; last.stime.tv_usec = bi.system_time.microseconds;
+-            last.at = now;
++            /* Clamp monotonic so migrating a guest task across host worker threads never moves rusage backwards. */
++            int64_t u = (int64_t)bi.user_time.seconds * 1000000ll + bi.user_time.microseconds;
++            int64_t s = (int64_t)bi.system_time.seconds * 1000000ll + bi.system_time.microseconds;
++            int64_t ou = t->rusage_utime.tv_sec * 1000000ll + t->rusage_utime.tv_usec;
++            int64_t os = t->rusage_stime.tv_sec * 1000000ll + t->rusage_stime.tv_usec;
++            if (u > ou) {
++                t->rusage_utime.tv_sec = bi.user_time.seconds;
++                t->rusage_utime.tv_usec = bi.user_time.microseconds;
++            }
++            if (s > os) {
++                t->rusage_stime.tv_sec = bi.system_time.seconds;
++                t->rusage_stime.tv_usec = bi.system_time.microseconds;
++            }
++            t->rusage_at = now;
+         }
+     }
+-    ru->ru_utime = last.utime;
+-    ru->ru_stime = last.stime;
++    ru->ru_utime = t->rusage_utime;
++    ru->ru_stime = t->rusage_stime;
+     ru->ru_maxrss = host_maxrss_kib(); /* RUSAGE_THREAD reports the process maxrss */
+ }
+ 
+@@ -213,7 +223,7 @@ LKD_SYSCALL(getrusage)
+     int who = LKD_ARGI(0);
+     struct lx_rusage ru;
+     if (who == LX_RUSAGE_SELF) wait_rusage_now(&ru);
+-    else if (who == LX_RUSAGE_THREAD) thread_rusage(&ru);
++    else if (who == LX_RUSAGE_THREAD) thread_rusage(t, &ru);
+     else if (who == LX_RUSAGE_CHILDREN) children_rusage(t, &ru);
+     else return -LX_EINVAL;
+     return lkd_user_write(LKD_ARGP(1), &ru, sizeof ru) ? -LX_EFAULT : 0;
+diff --git a/lkd/src/task/time.c b/lkd/src/task/time.c
+index 8a62468..c621c05 100644
+--- a/lkd/src/task/time.c
++++ b/lkd/src/task/time.c
+@@ -43,8 +43,31 @@ static int host_clock_of(int clk, clockid_t *out)
+     }
+ }
+ 
++static int64_t mach_to_ns(uint64_t t)
++{
++    static _Atomic uint64_t cached_tb; /* low 32: numer, high 32: denom */
++    uint64_t tb = atomic_load_explicit(&cached_tb, memory_order_relaxed);
++    if (__builtin_expect(!tb, 0)) {
++        mach_timebase_info_data_t info;
++        mach_timebase_info(&info);
++        tb = (uint64_t)info.numer | ((uint64_t)info.denom << 32);
++        atomic_store_explicit(&cached_tb, tb, memory_order_relaxed);
++    }
++    uint32_t numer = (uint32_t)tb, denom = (uint32_t)(tb >> 32);
++    if (__builtin_expect(numer == denom, 1)) return (int64_t)t;
++    return (int64_t)((__uint128_t)t * numer / denom);
++}
++
+ int64_t lx_clock_now_ns(int clk)
+ {
++    switch (clk) {
++    case LX_CLOCK_MONOTONIC: case LX_CLOCK_MONOTONIC_RAW: case LX_CLOCK_MONOTONIC_COARSE:
++        return mach_to_ns(mach_absolute_time());
++    case LX_CLOCK_BOOTTIME: case LX_CLOCK_BOOTTIME_ALARM:
++        return mach_to_ns(mach_continuous_time());
++    default:
++        break;
++    }
+     clockid_t h;
+     if (host_clock_of(clk, &h) < 0) return -1;
+     return (int64_t)clock_gettime_nsec_np(h);
+@@ -52,13 +75,6 @@ int64_t lx_clock_now_ns(int clk)
+ 
+ int64_t lkd_guest_clock_ns(int clockid) { return lx_clock_now_ns(clockid); }
+ 
+-static int64_t mach_to_ns(uint64_t t)
+-{
+-    static mach_timebase_info_data_t tb;
+-    if (!tb.denom) mach_timebase_info(&tb);
+-    return (int64_t)((__uint128_t)t * tb.numer / tb.denom);
+-}
+-
+ /* ---- CPU clocks (kernel/time/posix-cpu-timers.c encoding) -------------------------------------- */
+ 
+ #define CPUCLOCK_PROF 0
+diff --git a/lkd/tests/test_mm_watch.c b/lkd/tests/test_mm_watch.c
+index 4c5356f..7dc5a42 100644
+--- a/lkd/tests/test_mm_watch.c
++++ b/lkd/tests/test_mm_watch.c
+@@ -40,11 +40,17 @@ static void handler(int sig, siginfo_t *si, void *ctx)
+     (void)si;
+     if (lkd_fault_try_recover(ctx)) return;
+     ucontext_t *uc = ctx;
++#if defined(__aarch64__)
+     uint32_t esr = uc->uc_mcontext->__es.__esr;
+     uint64_t far = uc->uc_mcontext->__es.__far;
+     uint32_t ec = esr >> 26, wnr = (esr >> 6) & 1;
++    int is_data_write = (ec == 0x24 || ec == 0x25) && wnr;
++#elif defined(__x86_64__)
++    uint64_t far = uc->uc_mcontext->__es.__faultvaddr;
++    int is_data_write = uc->uc_mcontext->__es.__trapno == 14 && (uc->uc_mcontext->__es.__err & 2u) != 0;
++#endif
+     faults++;
+-    if ((ec == 0x24 || ec == 0x25) && wnr && lkd_mm_code_write_fault(lkd_h2g((void *)far)) == 1) {
++    if (is_data_write && lkd_mm_code_write_fault(lkd_h2g((void *)(uintptr_t)far)) == 1) {
+         handled++;
+         return; /* retry the store */
+     }
+diff --git a/wsd/build.sh b/wsd/build.sh
+index e490f1c..21eb820 100755
+--- a/wsd/build.sh
++++ b/wsd/build.sh
+@@ -1,9 +1,10 @@
+ #!/bin/sh
+-# Build wsd (native arm64, ad-hoc signed, no entitlements).
++# Build wsd (native macOS arm64/x86_64, ad-hoc signed, no entitlements).
+ set -eu
+ S=$(cd "$(dirname "$0")" && pwd)
++ARCH="${ARCH:-$(uname -m)}"
+ mkdir -p "$S/bin"
+-clang -arch arm64 -fobjc-arc -O2 -Wall -Wno-deprecated-declarations -o "$S/bin/wsd" "$S/wsd.m" \
++clang -arch "$ARCH" -fobjc-arc -O2 -Wall -Wno-deprecated-declarations -o "$S/bin/wsd" "$S/wsd.m" \
+   -framework Cocoa -framework Metal -framework MetalFX -framework QuartzCore -framework Carbon -framework AudioToolbox -framework CoreAudio -framework IOKit
+ codesign -s - -f "$S/bin/wsd"
+ codesign -d --entitlements - "$S/bin/wsd" 2>&1 | tail -2
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+index 11091f1..718fd70 100644
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -15,6 +15,7 @@
+ #import <Metal/Metal.h>
+ #import <MetalFX/MetalFX.h>
+ #import <QuartzCore/QuartzCore.h>
++#import <IOSurface/IOSurface.h>
+ #import <Carbon/Carbon.h> /* kVK_* */
+ 
+ #include <errno.h>
+@@ -48,6 +49,7 @@
+ static BOOL g_frame_gen;
+ static BOOL g_voice_processing;
+ static BOOL g_headless;
++static BOOL g_no_vsync;
+ static const uint32_t kHeadlessWidth = 320;
+ static const uint32_t kHeadlessHeight = 180;
+ static uint32_t g_mode_width_px, g_mode_height_px; /* SET_DISPLAY_MODE: the size a game switched the display to, 0: that side is not lowered */
+@@ -228,9 +230,10 @@ @interface WsdWindow : NSObject <NSWindowDelegate>
+ @property int redisplayTries;
+ @property uint64_t pendingSerial, pendingClientNs, pendingReceivedNs;
+ @property uint32_t replaced, nPresented, nZero;
++@property NSUInteger inFlightDrawables;
+ /* present interval statistics (logged every 120 shown frames per plane) */
+-@property uint64_t statLastNs, statSumNs, statMaxNs, statMinNs;
+-@property uint32_t statCount;
++@property uint64_t statLastNs, statSumNs, statMaxNs, statMinNs, statLatSumNs;
++@property uint32_t statCount, statLatCount;
+ @property BOOL relative, clip, fullscreen, transitioning;
+ @property BOOL nativeFullscreen, nativeFullscreenTransition, clientFullscreen, hasSavedStyle;
+ @property BOOL directScanout, presentationHidden;
+@@ -1223,7 +1226,7 @@ static NSWindowStyleMask style_mask(uint32_t style) {
+   l.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
+   l.framebufferOnly = YES;
+   l.maximumDrawableCount = 3;
+-  l.displaySyncEnabled = YES;
++  l.displaySyncEnabled = !g_no_vsync;
+   l.allowsNextDrawableTimeout = YES;
+   l.contentsGravity = kCAGravityResize;
+   return l;
+@@ -1847,7 +1850,8 @@ - (void)tick:(CADisplayLink *)link {
+   } else {
+     [self tickPlane];
+   }
+-  if (self.overlay) [self.overlay tickPlane];
++  NSUInteger maxInFlight = g_no_vsync ? 2 : 1;
++  if (self.overlay && (g_frame_gen || self.overlay.inFlightDrawables < maxInFlight)) [self.overlay tickPlane];
+ }
+ 
+ - (CGSize)presentationSizeForWidth:(NSUInteger)bufWidth height:(NSUInteger)bufHeight {
+@@ -1924,7 +1928,13 @@ - (void)prepareFrameGenFor:(WsdBuffer *)buffer {
+     desc.outputWidth = buffer.width;
+     desc.outputHeight = buffer.height;
+     if (@available(macOS 27.0, *)) {
++#if defined(__MAC_27_0)
+       desc.requiresPrevColorTexture = YES;
++#else
++      if ([desc respondsToSelector:@selector(setRequiresPrevColorTexture:)]) {
++        [(id)desc setValue:@YES forKey:@"requiresPrevColorTexture"];
++      }
++#endif
+     }
+     id<MTLFXFrameInterpolator> fi = [desc newFrameInterpolatorWithDevice:g_dev];
+     if (!fi) {
+@@ -2075,6 +2085,8 @@ - (void)tickPlane {
+   if (!CGSizeEqualToSize(self.layer.drawableSize, want)) self.layer.drawableSize = want;
+   id<CAMetalDrawable> d = [self.layer nextDrawable];
+   if (!d) return; /* keep it pending */
++  self.inFlightDrawables++;
++  __block BOOL drawableCounted = YES;
+ 
+   if (presentHeldReal) {
+     self.fgRealPending = NO;
+@@ -2193,6 +2205,10 @@ - (void)tickPlane {
+     e2.presented_ns = (uint64_t)(dr.presentedTime * 1e9);
+     dispatch_async(dispatch_get_main_queue(), ^{
+       WsdWindow *sw = weakSelf;
++      if (drawableCounted) {
++        drawableCounted = NO;
++        if (sw && sw.inFlightDrawables > 0) sw.inFlightDrawables--;
++      }
+       if (e2.presented_ns) sw.nPresented++; else sw.nZero++;
+       if (e2.presented_ns && !redisplay) {
+         if (ranFrameGen && sw && ((++sw.fgPresented % 120) == 1))
+@@ -2217,11 +2233,17 @@ - (void)tickPlane {
+           sw.statSumNs += d;
+           if (d > sw.statMaxNs) sw.statMaxNs = d;
+           if (!sw.statMinNs || d < sw.statMinNs) sw.statMinNs = d;
++          if (b && e2.client_time_ns && e2.presented_ns > e2.client_time_ns) {
++            sw.statLatSumNs += (e2.presented_ns - e2.client_time_ns);
++            sw.statLatCount++;
++          }
+           if (++sw.statCount == 120) {
++            double avgLatMs = sw.statLatCount ? (sw.statLatSumNs / (double)sw.statLatCount / 1e6) : 0.0;
+             LOG("window %u %s: 120 frames shown, present interval avg %.3f min %.3f max %.3f ms, latency submit->shown %.3f ms",
+                 sw.windowId, sw.isOverlay ? "overlay" : "base", sw.statSumNs / 120 / 1e6, sw.statMinNs / 1e6,
+-                sw.statMaxNs / 1e6, (b && e2.presented_ns > e2.client_time_ns ? e2.presented_ns - e2.client_time_ns : 0) / 1e6);
++                sw.statMaxNs / 1e6, avgLatMs);
+             sw.statCount = 0; sw.statSumNs = sw.statMaxNs = sw.statMinNs = 0;
++            sw.statLatSumNs = 0; sw.statLatCount = 0;
+           }
+         }
+         sw.statLastNs = e2.presented_ns;
+@@ -2232,6 +2254,8 @@ - (void)tickPlane {
+         sw.redisplay = YES;
+       }
+       if (b && !redisplay) [weakSelf sendEvent:WSD_EV_PRESENTED payload:&e2 len:sizeof(e2) extra:nil];
++      NSUInteger maxInFlight = g_no_vsync ? 2 : 1;
++      if (sw && sw.pendingBuffer && !g_frame_gen && sw.inFlightDrawables < maxInFlight) [sw tickPlane];
+     });
+   }];
+   [cb presentDrawable:d];
+@@ -2241,21 +2265,28 @@ - (void)tickPlane {
+   CAMetalLayer *layer = self.layer;
+   [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
+     (void)layer;
+-    if (c.status != MTLCommandBufferStatusCompleted) {
+-      if (ranFrameGen) {
++    BOOL failed = (c.status != MTLCommandBufferStatusCompleted);
++    uint64_t gpuNs = (!failed && !redisplay && c.GPUEndTime > c.GPUStartTime)
++                         ? (uint64_t)((c.GPUEndTime - c.GPUStartTime) * 1e9)
++                         : 0;
++    if (failed) {
++      if (ranFrameGen)
+         LOG("window %u: MetalFX FrameGen failed: %s", ev.window_id, c.error.localizedDescription.UTF8String);
+-        dispatch_async(dispatch_get_main_queue(), ^{ g_frame_gen = NO; [weakSelf resetFrameGen]; });
+-      }
+-      if (scaler) {
++      if (scaler)
+         LOG("window %u: MetalFX presentation failed: %s", ev.window_id, c.error.localizedDescription.UTF8String);
+-        dispatch_async(dispatch_get_main_queue(), ^{ g_spatial_upscale = NO; });
+-      }
+-    } else if (!redisplay && c.GPUEndTime > c.GPUStartTime) {
+-      uint64_t gpuNs = (uint64_t)((c.GPUEndTime - c.GPUStartTime) * 1e9);
+-      if (ranFrameGen) {
+-        dispatch_async(dispatch_get_main_queue(), ^{
+-          WsdWindow *sw = weakSelf;
+-          if (!sw) return;
++    }
++    if (!failed && !gpuNs && (!b || redisplay)) return;
++    dispatch_async(dispatch_get_main_queue(), ^{
++      WsdWindow *sw = weakSelf;
++      if (failed) {
++        if (drawableCounted) {
++          drawableCounted = NO;
++          if (sw && sw.inFlightDrawables > 0) sw.inFlightDrawables--;
++        }
++        if (ranFrameGen) { g_frame_gen = NO; [sw resetFrameGen]; }
++        if (scaler) g_spatial_upscale = NO;
++      } else if (gpuNs && sw) {
++        if (ranFrameGen) {
+           sw.fgGpuSumNs += gpuNs;
+           if (++sw.fgGpuCount == 120) {
+             LOG("window %u: MetalFX FrameGen 120 generated frames (%lux%lu -> %lux%lu%s), GPU avg %.2f ms",
+@@ -2265,11 +2296,7 @@ - (void)tickPlane {
+             sw.fgGpuSumNs = 0;
+             sw.fgGpuCount = 0;
+           }
+-        });
+-      } else if (scaler) {
+-        dispatch_async(dispatch_get_main_queue(), ^{
+-          WsdWindow *sw = weakSelf;
+-          if (!sw) return;
++        } else if (scaler) {
+           sw.spatialGpuSumNs += gpuNs;
+           if (++sw.spatialGpuCount == 120) {
+             LOG("window %u: MetalFX Spatial 120 frames (%lux%lu -> %lux%lu, %s), GPU avg %.2f ms",
+@@ -2279,11 +2306,10 @@ - (void)tickPlane {
+             sw.spatialGpuSumNs = 0;
+             sw.spatialGpuCount = 0;
+           }
+-        });
++        }
+       }
+-    }
+-    if (b && !redisplay)
+-      dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf releaseBuffer:b serial:serial shown:YES]; });
++      if (b && !redisplay) [sw releaseBuffer:b serial:serial shown:YES];
++    });
+   }];
+   [cb commit];
+ }
+@@ -2862,15 +2888,77 @@ - (void)attachBuffer:(const struct wsd_buffer_attach *)a {
+   MTLPixelFormat pf = a->format == WSD_FMT_BGRA8 ? MTLPixelFormatBGRA8Unorm
+                       : a->format == WSD_FMT_RGBA8 ? MTLPixelFormatRGBA8Unorm
+                       : a->format == WSD_FMT_RGB10A2 ? MTLPixelFormatRGB10A2Unorm : MTLPixelFormatInvalid;
+-  NSUInteger align = pf != MTLPixelFormatInvalid ? [g_dev minimumLinearTextureAlignmentForPixelFormat:pf] : 1;
+   struct stat st;
++  if (!a->buffer_id || self.buffers[@(a->buffer_id)] || self.buffers.count >= WSD_MAX_BUFFERS ||
++      pf == MTLPixelFormatInvalid || !a->width || !a->height || a->width > 16384 || a->height > 16384 ||
++      fstat(fd, &st)) {
++    close(fd);
++    [self error:WSD_BUFFER_ATTACH code:-EINVAL];
++    return;
++  }
++
++  /* VRAM-resident IOSurface zero-copy import: detect DXMT's 64-byte 'DIOS' wire
++   * descriptor at a->offset via 1-page mmap (macOS shm_open fds do not support pread). */
+   size_t page = (size_t)getpagesize();
+   uint64_t floor_off = a->offset & ~(uint64_t)(page - 1), delta = a->offset - floor_off;
++  struct {
++    uint32_t magic, version, iosurface_id, width, height, bytes_per_row, dxgi_format, pixel_format, owner_pid, checksum;
++    uint32_t reserved[6];
++  } ios_hdr = {0};
++  BOOL have_ios_hdr = NO;
++  if (st.st_size > 0 && a->offset <= (uint64_t)st.st_size &&
++      (uint64_t)st.st_size - a->offset >= sizeof(ios_hdr)) {
++    uint64_t hdr_maplen = (delta + sizeof(ios_hdr) + page - 1) & ~(uint64_t)(page - 1);
++    if ((uint64_t)st.st_size >= floor_off + hdr_maplen) {
++      void *hp = mmap(NULL, (size_t)hdr_maplen, PROT_READ, MAP_SHARED, fd, (off_t)floor_off);
++      if (hp != MAP_FAILED) {
++        memcpy(&ios_hdr, (const uint8_t *)hp + delta, sizeof(ios_hdr));
++        munmap(hp, (size_t)hdr_maplen);
++        have_ios_hdr = YES;
++      }
++    }
++  }
++  if (have_ios_hdr &&
++      ios_hdr.magic == 0x534F4944u /* 'DIOS' */ && ios_hdr.version == 1u &&
++      ios_hdr.iosurface_id != 0 && ios_hdr.width == a->width && ios_hdr.height == a->height &&
++      ios_hdr.bytes_per_row >= (uint64_t)a->width * 4) {
++    uint32_t h = 0x811C9DC5u;
++    const uint32_t fields[9] = {
++      ios_hdr.magic, ios_hdr.version, ios_hdr.iosurface_id, ios_hdr.width, ios_hdr.height,
++      ios_hdr.bytes_per_row, ios_hdr.dxgi_format, ios_hdr.pixel_format, ios_hdr.owner_pid,
++    };
++    for (int fi = 0; fi < 9; fi++) { h ^= fields[fi]; h *= 0x01000193u; }
++    if (h == ios_hdr.checksum) {
++      close(fd);
++      IOSurfaceRef surf = IOSurfaceLookup(ios_hdr.iosurface_id);
++      if (!surf || IOSurfaceGetWidth(surf) != a->width || IOSurfaceGetHeight(surf) != a->height) {
++        if (surf) CFRelease(surf);
++        [self error:WSD_BUFFER_ATTACH code:-EINVAL];
++        return;
++      }
++      MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:a->width
++                                                                                   height:a->height mipmapped:NO];
++      td.usage = MTLTextureUsageShaderRead;
++      td.storageMode = g_dev.hasUnifiedMemory ? MTLStorageModeShared : MTLStorageModeManaged;
++      id<MTLTexture> tex = [g_dev newTextureWithDescriptor:td iosurface:surf plane:0];
++      CFRelease(surf); /* Metal texture retains the backing IOSurface for its lifetime. */
++      if (!tex) { [self error:WSD_BUFFER_ATTACH code:-EINVAL]; return; }
++      WsdBuffer *b = [WsdBuffer new];
++      b.bufferId = a->buffer_id; b.width = a->width; b.height = a->height;
++      b.stride = ios_hdr.bytes_per_row; b.format = a->format;
++      b.texture = tex;
++      b.cpu = NULL;
++      self.buffers[@(a->buffer_id)] = b;
++      LOG("client %d: buffer %u %ux%u stride %u fmt %u IOSurface id=%u (VRAM zero-copy)", self.pid, a->buffer_id,
++          a->width, a->height, b.stride, a->format, ios_hdr.iosurface_id);
++      return;
++    }
++  }
++
++  NSUInteger align = [g_dev minimumLinearTextureAlignmentForPixelFormat:pf];
+   uint64_t maplen = (delta + a->size + page - 1) & ~(uint64_t)(page - 1);
+-  if (!a->buffer_id || self.buffers[@(a->buffer_id)] || self.buffers.count >= WSD_MAX_BUFFERS ||
+-      pf == MTLPixelFormatInvalid || !a->width || !a->height || a->width > 16384 || a->height > 16384 ||
+-      a->stride < (uint64_t)a->width * 4 || a->size < (uint64_t)a->stride * a->height || (a->stride % align) ||
+-      (delta % align) || fstat(fd, &st) || (uint64_t)st.st_size < floor_off + maplen) {
++  if (a->stride < (uint64_t)a->width * 4 || a->size < (uint64_t)a->stride * a->height || (a->stride % align) ||
++      (delta % align) || (uint64_t)st.st_size < floor_off + maplen) {
+     close(fd);
+     [self error:WSD_BUFFER_ATTACH code:-EINVAL];
+     return;
+@@ -3260,6 +3348,8 @@ - (void)handle:(uint32_t)type data:(const uint8_t *)d len:(uint32_t)n {
+     o.pendingSerial = m->present.serial;
+     o.pendingClientNs = m->present.client_time_ns;
+     o.pendingReceivedNs = rx;
++    NSUInteger maxInFlight = g_no_vsync ? 2 : 1;
++    if (!g_frame_gen && o.inFlightDrawables < maxInFlight) [o tickPlane];
+     break;
+   }
+   case WSD_SET_TITLE: {
+@@ -3759,7 +3849,7 @@ static int parse_render_percent(const char *arg) {
+ int main(int argc, char **argv) {
+   @autoreleasepool {
+     const char *dir = NULL, *render_percent = NULL;
+-    int spatial_cli = -1, framegen_cli = -1, voice_cli = -1, headless_cli = -1;
++    int spatial_cli = -1, framegen_cli = -1, voice_cli = -1, headless_cli = -1, novsync_cli = -1;
+     for (int i = 1; i < argc; i++) {
+       if (!strcmp(argv[i], "--dir") && i + 1 < argc) dir = argv[++i];
+       else if (!strcmp(argv[i], "--exit-on-disconnect")) g_exit_on_disconnect = YES;
+@@ -3771,11 +3861,13 @@ int main(int argc, char **argv) {
+       else if (!strcmp(argv[i], "--no-voice-processing")) voice_cli = 0;
+       else if (!strcmp(argv[i], "--headless")) headless_cli = 1;
+       else if (!strcmp(argv[i], "--no-headless")) headless_cli = 0;
++      else if (!strcmp(argv[i], "--no-vsync")) novsync_cli = 1;
++      else if (!strcmp(argv[i], "--vsync")) novsync_cli = 0;
+       else if (!strcmp(argv[i], "--render-percent")) /* a following option is not its value */
+         render_percent = i + 1 < argc && strncmp(argv[i + 1], "--", 2) ? argv[++i] : "(no value)";
+     }
+     if (!dir) {
+-      fprintf(stderr, "usage: wsd --dir <private-dir> [--exit-on-disconnect] [--render-percent N] [--metalfx-spatial] [--metalfx-framegen] [--voice-processing] [--headless]\n");
++      fprintf(stderr, "usage: wsd --dir <private-dir> [--exit-on-disconnect] [--render-percent N] [--metalfx-spatial] [--metalfx-framegen] [--voice-processing] [--headless] [--no-vsync]\n");
+       return 2;
+     }
+     setvbuf(stderr, NULL, _IOLBF, 0);
+@@ -3787,6 +3879,11 @@ int main(int argc, char **argv) {
+                         ? preferredFraction : g_render_percent / 100.0;
+     g_probe_enabled = getenv("WSD_LATENCY_PROBE") != NULL;
+ 
++    const char *novsync_env = getenv("WSD_NO_VSYNC");
++    if (novsync_env && *novsync_env) g_no_vsync = strcmp(novsync_env, "0") != 0;
++    if (novsync_cli >= 0) g_no_vsync = novsync_cli != 0;
++    if (g_no_vsync) LOG("display sync (vsync) disabled");
++
+     BOOL want_headless = NO;
+     const char *headless_env = getenv("WSD_HEADLESS");
+     if (headless_env && *headless_env) want_headless = strcmp(headless_env, "0") != 0;

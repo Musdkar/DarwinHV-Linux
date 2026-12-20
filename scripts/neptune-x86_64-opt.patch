@@ -1,0 +1,181 @@
+diff --git a/virglrenderer/src/neptune/npt_context.c b/virglrenderer/src/neptune/npt_context.c
+index 8e04456..0162e9c 100644
+--- a/virglrenderer/src/neptune/npt_context.c
++++ b/virglrenderer/src/neptune/npt_context.c
+@@ -44,12 +44,15 @@ equal_uint32(const void *a, const void *b)
+    return *(const uint32_t *)a == *(const uint32_t *)b;
+ }
+ 
+-/* Pointer-based IDs share low zero-bits on aligned objects; XXH32
+- * spreads them uniformly. */
++/* Pointer-based IDs share low zero-bits on aligned objects; splitmix64
++ * mixes all 64 bits in a few integer ops instead of calling XXH32. */
+ static uint32_t
+ hash_uint64(const void *key)
+ {
+-   return XXH32(key, sizeof(uint64_t), 0);
++   uint64_t v = *(const uint64_t *)key;
++   v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9ull;
++   v = (v ^ (v >> 27)) * 0x94d049bb133111ebull;
++   return (uint32_t)(v ^ (v >> 31));
+ }
+ 
+ static bool
+@@ -178,6 +181,21 @@ npt_object_type_has_ancestor(npt_object_type t, npt_object_type target)
+    return false;
+ }
+ 
++static inline void
++npt_context_bump_object_gen_locked(struct npt_context *ctx, uint64_t inval_id)
++{
++   const uint64_t gen =
++      atomic_load_explicit(&ctx->object_gen, memory_order_relaxed);
++   /* Odd/even seqlock: publish odd gen + seq_cst fence BEFORE writing the ring slot
++    * so a concurrent decoder scanning object_inval_ids[] can never miss an overwrite. */
++   atomic_store_explicit(&ctx->object_gen, gen + 1, memory_order_release);
++   atomic_thread_fence(memory_order_seq_cst);
++   atomic_store_explicit(
++      &ctx->object_inval_ids[(gen >> 1) & (NPT_OBJECT_INVAL_RING_SIZE - 1)],
++      inval_id, memory_order_relaxed);
++   atomic_store_explicit(&ctx->object_gen, gen + 2, memory_order_release);
++}
++
+ void
+ npt_context_register_object(struct npt_context *ctx,
+                             uint64_t id,
+@@ -201,8 +219,7 @@ npt_context_register_object(struct npt_context *ctx,
+          if (existing->type == NPT_OBJECT_TYPE_IUNKNOWN ||
+              npt_object_type_has_ancestor(type, existing->type)) {
+             existing->type = type;
+-            atomic_fetch_add_explicit(&ctx->object_gen, 1,
+-                                      memory_order_release);
++            npt_context_bump_object_gen_locked(ctx, id);
+          } else if (type != NPT_OBJECT_TYPE_IUNKNOWN &&
+                     !npt_object_type_has_ancestor(existing->type, type)) {
+             npt_log("object table: id 0x%016" PRIx64
+@@ -240,9 +257,9 @@ npt_context_unregister_object(struct npt_context *ctx, uint64_t id)
+    if (entry) {
+       free(entry->data);
+       _mesa_hash_table_remove(ctx->object_table, entry);
+-      /* Invalidate every decoder's lookup cache before the id can be
+-       * reused by a new object. */
+-      atomic_fetch_add_explicit(&ctx->object_gen, 1, memory_order_release);
++      /* Invalidate every decoder's lookup cache entry before the id can be
++       * reused by a new object, without wiping the entire cache on single releases. */
++      npt_context_bump_object_gen_locked(ctx, id);
+    }
+    mtx_unlock(&ctx->object_mutex);
+ }
+@@ -289,8 +306,8 @@ static inline uint32_t
+ npt_lookup_cache_slot(uint64_t id)
+ {
+    /* ids are COM pointers (16-byte aligned) or small monotonic guest
+-    * counters; fold the useful bits down. */
+-   return (uint32_t)((id >> 4) ^ (id >> 16) ^ (id >> 28)) &
++    * counters; fold the useful bits down to 11 bits (2048 slots). */
++   return (uint32_t)((id >> 4) ^ (id >> 15) ^ (id >> 26)) &
+           (NPT_CS_LOOKUP_CACHE_SIZE - 1);
+ }
+ 
+@@ -332,8 +349,37 @@ npt_context_lookup_object_impl(struct npt_context *ctx,
+       const uint64_t gen =
+          atomic_load_explicit(&ctx->object_gen, memory_order_acquire);
+       if (unlikely(dec->lookup_gen != gen)) {
+-         memset(dec->lookup_cache, 0, sizeof(dec->lookup_cache));
+-         dec->lookup_gen = gen;
++         const uint64_t delta_steps = (gen - dec->lookup_gen) >> 1;
++         bool full_flush = (gen & 1u) != 0 ||
++                           delta_steps >= NPT_OBJECT_INVAL_RING_SIZE;
++         if (!full_flush) {
++            const uint64_t start_step = dec->lookup_gen >> 1;
++            const uint64_t end_step = gen >> 1;
++            for (uint64_t step = start_step; step < end_step; step++) {
++               const uint64_t inv = atomic_load_explicit(
++                  &ctx->object_inval_ids[step & (NPT_OBJECT_INVAL_RING_SIZE - 1)],
++                  memory_order_relaxed);
++               if (!inv) {
++                  full_flush = true;
++                  break;
++               }
++               struct npt_cs_lookup_entry *ie =
++                  &dec->lookup_cache[npt_lookup_cache_slot(inv)];
++               if (ie->id == inv)
++                  ie->id = 0;
++            }
++            /* Order all slot loads before reading gen2; flush whole cache if any
++             * concurrent write (even still odd / in-flight) could have reached start_step. */
++            atomic_thread_fence(memory_order_seq_cst);
++            const uint64_t gen2 =
++               atomic_load_explicit(&ctx->object_gen, memory_order_acquire);
++            const uint64_t max_written_steps = (gen2 - dec->lookup_gen + 1) >> 1;
++            if (max_written_steps >= NPT_OBJECT_INVAL_RING_SIZE)
++               full_flush = true;
++         }
++         if (full_flush)
++            memset(dec->lookup_cache, 0, sizeof(dec->lookup_cache));
++         dec->lookup_gen = gen & ~1ull;
+       }
+       ce = &dec->lookup_cache[npt_lookup_cache_slot(id)];
+       if (likely(ce->id == id &&
+diff --git a/virglrenderer/src/neptune/npt_context.h b/virglrenderer/src/neptune/npt_context.h
+index 9fd5e51..6ee7e41 100644
+--- a/virglrenderer/src/neptune/npt_context.h
++++ b/virglrenderer/src/neptune/npt_context.h
+@@ -143,6 +143,8 @@ struct npt_context {
+     * cache can only hold ids that were present, and a fresh id is a
+     * miss until first looked up. */
+    _Atomic uint64_t object_gen;
++#define NPT_OBJECT_INVAL_RING_SIZE 16u
++   _Atomic uint64_t object_inval_ids[NPT_OBJECT_INVAL_RING_SIZE];
+ 
+    mtx_t pending_blob_mutex;
+    struct hash_table *pending_blob_table;  /* blob_id -> npt_pending_blob */
+diff --git a/virglrenderer/src/neptune/npt_cs.h b/virglrenderer/src/neptune/npt_cs.h
+index b2b207f..5019ace 100644
+--- a/virglrenderer/src/neptune/npt_cs.h
++++ b/virglrenderer/src/neptune/npt_cs.h
+@@ -191,7 +191,7 @@ struct npt_cs_decoder_saved_state {
+  * every ring thread an exclusive line acquisition per handle argument.
+  * Direct-mapped; flushed whole when the context's object generation moves
+  * (any unregister / type change). */
+-#define NPT_CS_LOOKUP_CACHE_SIZE 256u
++#define NPT_CS_LOOKUP_CACHE_SIZE 2048u
+ struct npt_cs_lookup_entry {
+    uint64_t id;
+    void *host_ptr;
+diff --git a/virglrenderer/src/neptune/npt_ring.c b/virglrenderer/src/neptune/npt_ring.c
+index c87c4d4..4a7fe30 100644
+--- a/virglrenderer/src/neptune/npt_ring.c
++++ b/virglrenderer/src/neptune/npt_ring.c
+@@ -287,17 +287,29 @@ npt_ring_cond_wait_ns(struct npt_ring *ring, uint64_t ns)
+ static void
+ npt_ring_relax(uint32_t *iter)
+ {
+-   const uint32_t busy_wait_order = 4;
++   const uint32_t pause_iters = 32;
++   const uint32_t busy_wait_order = 6; /* yield up to iter 63 */
+    const uint32_t base_sleep_us = 10;
++   const uint32_t max_sleep_us = 100;
+ 
+    (*iter)++;
++   if (*iter < pause_iters) {
++#if defined(__x86_64__) || defined(__i386__)
++      __asm__ volatile("pause" ::: "memory");
++#elif defined(__aarch64__)
++      __asm__ volatile("yield" ::: "memory");
++#endif
++      return;
++   }
+    if (*iter < (1u << busy_wait_order)) {
+       thrd_yield();
+       return;
+    }
+ 
+    const uint32_t shift = util_last_bit(*iter) - busy_wait_order - 1;
+-   const uint32_t us = base_sleep_us << shift;
++   uint32_t us = shift < 16 ? (base_sleep_us << shift) : max_sleep_us;
++   if (us > max_sleep_us)
++      us = max_sleep_us;
+    const struct timespec ts = {
+       .tv_sec = us / 1000000,
+       .tv_nsec = (us % 1000000) * 1000,
