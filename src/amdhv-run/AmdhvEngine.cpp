@@ -384,6 +384,8 @@ struct SliceExit {
 
 extern "C" int amdhv_lkd_can_inline(lkd_task* t);
 extern "C" int amdhv_lkd_fast_bypass_ok(lkd_task* t, uint64_t post_rip);
+extern "C" int amdhv_lkd_fd_is_nonblock_io(lkd_task* t, int fd);
+extern "C" int32_t amdhv_lkd_task_pid(lkd_task* t);
 extern "C" void lkd_mm_guard_close_all(void);
 #ifndef LKD_FUTEX_SHORT_FALLBACK
 #define LKD_FUTEX_SHORT_FALLBACK 1
@@ -433,10 +435,13 @@ void CountSyscall(uint64_t nr, bool inlined) {
 
 bool IsNonBlockingIoctl(uint32_t cmd) {
   switch (cmd) {
-    // /dev/ntsync object signal/query ioctls (never sleep; WAIT_ANY/WAIT_ALL stay out-of-line)
+    // /dev/ntsync object create/signal/query ioctls (never sleep; WAIT_ANY/WAIT_ALL use try_inline)
+    case 0x40084E80U: // NTSYNC_IOC_CREATE_SEM
     case 0xC0044E81U: // NTSYNC_IOC_SEM_RELEASE
+    case 0x40084E84U: // NTSYNC_IOC_CREATE_MUTEX
     case 0xC0084E85U: // NTSYNC_IOC_MUTEX_UNLOCK
     case 0x40044E86U: // NTSYNC_IOC_MUTEX_KILL
+    case 0x40084E87U: // NTSYNC_IOC_CREATE_EVENT
     case 0x80044E88U: // NTSYNC_IOC_EVENT_SET
     case 0x80044E89U: // NTSYNC_IOC_EVENT_RESET
     case 0x80044E8AU: // NTSYNC_IOC_EVENT_PULSE
@@ -447,6 +452,38 @@ bool IsNonBlockingIoctl(uint32_t cmd) {
     case LX_FIOCLEX:
     case LX_FIONCLEX:
     case LX_FIONBIO:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool IsInlinePtraceReq(uint64_t req) {
+  switch (req) {
+    case 1:      // PTRACE_PEEKTEXT
+    case 2:      // PTRACE_PEEKDATA
+    case 3:      // PTRACE_PEEKUSER
+    case 4:      // PTRACE_POKETEXT
+    case 5:      // PTRACE_POKEDATA
+    case 6:      // PTRACE_POKEUSER
+    case 7:      // PTRACE_CONT
+    case 8:      // PTRACE_KILL
+    case 9:      // PTRACE_SINGLESTEP
+    case 12:     // PTRACE_GETREGS
+    case 13:     // PTRACE_SETREGS
+    case 14:     // PTRACE_GETFPREGS
+    case 15:     // PTRACE_SETFPREGS
+    case 16:     // PTRACE_ATTACH
+    case 17:     // PTRACE_DETACH
+    case 24:     // PTRACE_SYSCALL
+    case 0x4200: // PTRACE_SETOPTIONS
+    case 0x4201: // PTRACE_GETEVENTMSG
+    case 0x4202: // PTRACE_GETSIGINFO
+    case 0x4203: // PTRACE_SETSIGINFO
+    case 0x4204: // PTRACE_GETREGSET
+    case 0x4205: // PTRACE_SETREGSET
+    case 0x4206: // PTRACE_SEIZE
+    case 0x4207: // PTRACE_INTERRUPT
       return true;
     default:
       return false;
@@ -467,7 +504,12 @@ bool TryInlineSyscall(GuestThread* gt, hv_vcpuid_t v, ShortWaitSlot& sw,
   uint64_t pre_a1 = 0;
   bool have_a0 = false;
   bool have_a1 = false;
+  bool have_a2 = false;
+  uint64_t pre_a2 = 0;
+  bool require_fast_bypass = false;
   bool futex_wait_try_inline = false;
+  bool epoll_wait_try_inline = false;
+  bool ntsync_wait_try_inline = false;
   int futex_op = 0;
   int futex_cmd = 0;
 
@@ -479,6 +521,10 @@ bool TryInlineSyscall(GuestThread* gt, hv_vcpuid_t v, ShortWaitSlot& sw,
     case LKD_NR_sched_yield:
       if (backlogged) return false;
       nargs = 0;
+      break;
+    case LKD_NR_close:
+      require_fast_bypass = true;
+      nargs = 1;
       break;
     case LKD_NR_time:
       nargs = 1;
@@ -497,6 +543,45 @@ bool TryInlineSyscall(GuestThread* gt, hv_vcpuid_t v, ShortWaitSlot& sw,
     case LKD_NR_getrusage:
       nargs = 2;
       break;
+    case LKD_NR_read:
+    case LKD_NR_write:
+    case LKD_NR_writev: {
+      pre_a0 = Rreg(v, HV_X86_RDI);
+      have_a0 = true;
+      if (!amdhv_lkd_fd_is_nonblock_io(gt->task, static_cast<int>(pre_a0)))
+        return false;
+      require_fast_bypass = true;
+      nargs = 3;
+      break;
+    }
+    case LKD_NR_fcntl: {
+      pre_a1 = Rreg(v, HV_X86_RSI);
+      have_a1 = true;
+      if (pre_a1 == 7 /* F_SETLKW */ || pre_a1 == 38 /* F_OFD_SETLKW */)
+        return false;
+      require_fast_bypass = true;
+      nargs = 3;
+      break;
+    }
+    case LKD_NR_tgkill: {
+      pre_a0 = Rreg(v, HV_X86_RDI);
+      have_a0 = true;
+      // Keep self-process tgkill on task pthread so immediate signal delivery runs cleanly.
+      if (static_cast<int32_t>(pre_a0) == amdhv_lkd_task_pid(gt->task))
+        return false;
+      require_fast_bypass = true;
+      nargs = 3;
+      break;
+    }
+    case LKD_NR_poll: {
+      pre_a2 = Rreg(v, HV_X86_RDX);
+      have_a2 = true;
+      if (static_cast<int>(pre_a2) != 0)
+        return false;
+      require_fast_bypass = true;
+      nargs = 3;
+      break;
+    }
     case LKD_NR_getcpu:
     case LKD_NR_lseek:
       nargs = 3;
@@ -504,8 +589,30 @@ bool TryInlineSyscall(GuestThread* gt, hv_vcpuid_t v, ShortWaitSlot& sw,
     case LKD_NR_ioctl: {
       pre_a1 = Rreg(v, HV_X86_RSI);
       have_a1 = true;
-      if (!IsNonBlockingIoctl(static_cast<uint32_t>(pre_a1))) return false;
+      const uint32_t cmd = static_cast<uint32_t>(pre_a1);
+      if (cmd == 0xC0284E82U /* NTSYNC_IOC_WAIT_ANY */ ||
+          cmd == 0xC0284E83U /* NTSYNC_IOC_WAIT_ALL */) {
+        ntsync_wait_try_inline = true;
+        break;
+      }
+      if (!IsNonBlockingIoctl(cmd)) return false;
       nargs = 3;
+      break;
+    }
+    case LKD_NR_ptrace: {
+      pre_a0 = Rreg(v, HV_X86_RDI);
+      have_a0 = true;
+      if (!IsInlinePtraceReq(pre_a0)) return false;
+      require_fast_bypass = true;
+      nargs = 4;
+      break;
+    }
+    case LKD_NR_wait4: {
+      pre_a2 = Rreg(v, HV_X86_RDX);
+      have_a2 = true;
+      if ((pre_a2 & 1ULL /* WNOHANG */) == 0) return false;
+      require_fast_bypass = true;
+      nargs = 4;
       break;
     }
     case LKD_NR_rt_sigprocmask:
@@ -516,6 +623,11 @@ bool TryInlineSyscall(GuestThread* gt, hv_vcpuid_t v, ShortWaitSlot& sw,
       break;
     case LKD_NR_getsockopt:
       nargs = 5;
+      break;
+    case LKD_NR_epoll_wait:
+    case LKD_NR_epoll_pwait:
+    case LKD_NR_epoll_pwait2:
+      epoll_wait_try_inline = true;
       break;
     case LKD_NR_futex: {
       pre_a1 = Rreg(v, HV_X86_RSI);
@@ -562,6 +674,55 @@ bool TryInlineSyscall(GuestThread* gt, hv_vcpuid_t v, ShortWaitSlot& sw,
     lkd_mm_guard_close_all();
     lkd_set_current(nullptr);
     return false;
+  }
+
+  if (ntsync_wait_try_inline) {
+    if (!amdhv_lkd_fast_bypass_ok(gt->task, rip + 2)) {
+      lkd_mm_guard_close_all();
+      lkd_set_current(nullptr);
+      return false;
+    }
+    const int fd = static_cast<int>(Rreg(v, HV_X86_RDI));
+    const uint32_t cmd = static_cast<uint32_t>(pre_a1);
+    const uint64_t arg = Rreg(v, HV_X86_RDX);
+    const int64_t ret = lkd_ntsync_try_inline(gt->task, fd, cmd, arg);
+    lkd_mm_guard_close_all();
+    lkd_set_current(nullptr);
+    if (ret == LKD_NTSYNC_NEED_BLOCK)
+      return false;
+    if (g_profile) CountSyscall(nr, true);
+    Wreg(v, HV_X86_RIP, rip + 2);
+    Wreg(v, HV_X86_RCX, rip + 2);
+    Wreg(v, HV_X86_R11, flags);
+    Wreg(v, HV_X86_RAX, static_cast<uint64_t>(ret));
+    return true;
+  }
+
+  if (epoll_wait_try_inline) {
+    if (!amdhv_lkd_fast_bypass_ok(gt->task, rip + 2)) {
+      lkd_mm_guard_close_all();
+      lkd_set_current(nullptr);
+      return false;
+    }
+    const int epfd = static_cast<int>(Rreg(v, HV_X86_RDI));
+    const uint64_t evp = Rreg(v, HV_X86_RSI);
+    const int maxevents = static_cast<int>(Rreg(v, HV_X86_RDX));
+    const int64_t tmo = static_cast<int64_t>(Rreg(v, HV_X86_R10));
+    const bool has_sig = (nr != LKD_NR_epoll_wait);
+    const uint64_t sigmask = has_sig ? Rreg(v, HV_X86_R8) : 0;
+    const uint64_t sigsz = has_sig ? Rreg(v, HV_X86_R9) : 0;
+    const int is_pwait2 = (nr == LKD_NR_epoll_pwait2) ? 1 : 0;
+    const int64_t ret = lkd_epoll_try_inline(gt->task, epfd, evp, maxevents, tmo, sigmask, sigsz, is_pwait2);
+    lkd_mm_guard_close_all();
+    lkd_set_current(nullptr);
+    if (ret == LKD_EPOLL_NEED_BLOCK)
+      return false;
+    if (g_profile) CountSyscall(nr, true);
+    Wreg(v, HV_X86_RIP, rip + 2);
+    Wreg(v, HV_X86_RCX, rip + 2);
+    Wreg(v, HV_X86_R11, flags);
+    Wreg(v, HV_X86_RAX, static_cast<uint64_t>(ret));
+    return true;
   }
 
   if (futex_wait_try_inline) {
@@ -647,6 +808,12 @@ bool TryInlineSyscall(GuestThread* gt, hv_vcpuid_t v, ShortWaitSlot& sw,
     return true;
   }
 
+  if (require_fast_bypass && !amdhv_lkd_fast_bypass_ok(gt->task, rip + 2)) {
+    lkd_mm_guard_close_all();
+    lkd_set_current(nullptr);
+    return false;
+  }
+
   // Run the normal LKD entry including syscall user dispatch. Its SUD check
   // obtains post-SYSCALL RIP from OpGetRegs. No allowlisted call can replace
   // the context, install a tracer, restart or exit.
@@ -654,7 +821,7 @@ bool TryInlineSyscall(GuestThread* gt, hv_vcpuid_t v, ShortWaitSlot& sw,
   rq.nr = nr;
   if (nargs >= 1) rq.a[0] = have_a0 ? pre_a0 : Rreg(v, HV_X86_RDI);
   if (nargs >= 2) rq.a[1] = have_a1 ? pre_a1 : Rreg(v, HV_X86_RSI);
-  if (nargs >= 3) rq.a[2] = Rreg(v, HV_X86_RDX);
+  if (nargs >= 3) rq.a[2] = have_a2 ? pre_a2 : Rreg(v, HV_X86_RDX);
   if (nargs >= 4) rq.a[3] = Rreg(v, HV_X86_R10);
   if (nargs >= 5) rq.a[4] = Rreg(v, HV_X86_R8);
   if (nargs >= 6) rq.a[5] = Rreg(v, HV_X86_R9);
@@ -666,6 +833,9 @@ bool TryInlineSyscall(GuestThread* gt, hv_vcpuid_t v, ShortWaitSlot& sw,
   const auto disp = lkd_syscall(gt->task, &rq, &ret);
   tls_gt = nullptr;
   lkd_set_current(nullptr);
+  if (disp == LKD_RESTART) {
+    return false;
+  }
   if (disp != LKD_RETURN) {
     fprintf(stderr, "[amdhv] unexpected inline syscall %llu disposition %d\n", nr, disp);
     abort();

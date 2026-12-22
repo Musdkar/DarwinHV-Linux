@@ -46,10 +46,10 @@ index e4d6524..4e60146 100644
  
  set(CMAKE_C_STANDARD 11)
 diff --git a/lkd/include/lkd/lkd.h b/lkd/include/lkd/lkd.h
-index e835248..07fa09a 100644
+index e835248..203aa63 100644
 --- a/lkd/include/lkd/lkd.h
 +++ b/lkd/include/lkd/lkd.h
-@@ -357,6 +357,57 @@ void lkd_trace_enable(int on);
+@@ -357,6 +357,65 @@ void lkd_trace_enable(int on);
  /* Number of times syscall nr hit the unimplemented path (-ENOSYS) since init. ANY, lock-free. */
  uint64_t lkd_enosys_count(unsigned nr);
  
@@ -103,6 +103,14 @@ index e835248..07fa09a 100644
 +/* Ring t's private futex wait word without writing to the wake pipe. Pair with a seq_cst store to
 + * *preempt_flag before calling. ANY thread, lock-free, never blocks. */
 +void lkd_futex_preempt_wake(lkd_task *t);
++
++#define LKD_EPOLL_NEED_BLOCK (-999999LL)
++int64_t lkd_epoll_try_inline(lkd_task *t, int epfd, uint64_t evp, int maxevents,
++                             int64_t timeout_arg, uint64_t sigmask, uint64_t sigsetsize,
++                             int is_pwait2);
++
++#define LKD_NTSYNC_NEED_BLOCK (-999999LL)
++int64_t lkd_ntsync_try_inline(lkd_task *t, int fd, uint32_t cmd, uint64_t arg);
 +
  #ifdef __cplusplus
  }
@@ -667,6 +675,338 @@ index 597272e..e314fb8 100644
      return (int64_t)nw;
  }
  
+diff --git a/lkd/src/mm/remote.c b/lkd/src/mm/remote.c
+index b23c6fa..fd3e168 100644
+--- a/lkd/src/mm/remote.c
++++ b/lkd/src/mm/remote.c
+@@ -8,6 +8,7 @@
+  * A guest pid is turned into a host pid through the family registry (lkd_proc_lookup).
+  */
+ #include <fcntl.h>
++#include <sys/event.h>
+ #include <sys/mman.h>
+ #include <sys/socket.h>
+ #include <sys/un.h>
+@@ -18,6 +19,8 @@
+ enum { OP_READ = 1, OP_WRITE = 2, OP_MAPS = 3 };
+ #define RF_FORCE 1u
+ #define CHUNK (1u << 20)
++#define MM_MAX_CONN 32
++#define MM_POOL_MAX 8
+ 
+ struct req { uint32_t op, flags; uint64_t gva, len; };
+ struct rsp { int64_t result; };
+@@ -27,6 +30,7 @@ static pthread_t srv_thr;
+ static int srv_running;
+ static _Atomic int srv_stop;
+ static char srv_path[104];
++static _Atomic uint64_t mm_pool[MM_POOL_MAX]; /* ((uint64_t)(uint32_t)hp << 32) | (uint32_t)fd, 0 = empty */
+ 
+ /* ---- Local access (the target side) ------------------------------------------------------------ */
+ 
+@@ -101,54 +105,145 @@ static int full_io(int fd, void *p, size_t n, int wr)
+     return 0;
+ }
+ 
+-static void serve_one(int c)
++static int serve_one(int c)
+ {
+     struct req q;
+     struct rsp a = { -LX_EINVAL };
+-    if (full_io(c, &q, sizeof q, 0)) return;
++    if (full_io(c, &q, sizeof q, 0)) return -1;
+     lkd_mm *mm = mm_win.owner;
+     if (q.op == OP_MAPS) {
+         size_t len = 0;
+         char *txt = mm ? lkd_mm_render_maps(mm, &len) : NULL;
+         a.result = txt ? (int64_t)len : (mm ? -LX_ENOMEM : -LX_ESRCH);
+-        if (!full_io(c, &a, sizeof a, 1) && txt) full_io(c, txt, len, 1);
++        int bad = full_io(c, &a, sizeof a, 1) || (txt && full_io(c, txt, len, 1));
+         free(txt);
+-        return;
++        return bad ? -1 : 0;
+     }
+     if (q.len > CHUNK) q.len = CHUNK;
+-    char *buf = malloc(q.len ? q.len : 1);
+-    if (!buf) { a.result = -LX_ENOMEM; full_io(c, &a, sizeof a, 1); return; }
++    char sbuf[4096];
++    char *buf = q.len <= sizeof sbuf ? sbuf : malloc(q.len);
++    if (!buf) {
++        a.result = -LX_ENOMEM;
++        return full_io(c, &a, sizeof a, 1) ? -1 : 0;
++    }
++    int bad = 0;
+     if (q.op == OP_WRITE) {
+-        if (full_io(c, buf, q.len, 0)) { free(buf); return; }
+-        a.result = mm_local_rw(mm, q.gva, buf, q.len, 1, q.flags & RF_FORCE);
+-        full_io(c, &a, sizeof a, 1);
++        if (full_io(c, buf, q.len, 0)) bad = 1;
++        else {
++            a.result = mm_local_rw(mm, q.gva, buf, q.len, 1, q.flags & RF_FORCE);
++            bad = full_io(c, &a, sizeof a, 1);
++        }
+     } else if (q.op == OP_READ) {
+         a.result = mm_local_rw(mm, q.gva, buf, q.len, 0, q.flags & RF_FORCE);
+-        if (!full_io(c, &a, sizeof a, 1) && a.result > 0) full_io(c, buf, (size_t)a.result, 1);
++        bad = full_io(c, &a, sizeof a, 1) || (a.result > 0 && full_io(c, buf, (size_t)a.result, 1));
+     } else {
+-        full_io(c, &a, sizeof a, 1);
++        bad = full_io(c, &a, sizeof a, 1);
+     }
+-    free(buf);
++    if (buf != sbuf) free(buf);
++    return bad ? -1 : 0;
++}
++
++static void set_conn_opts(int c)
++{
++    fcntl(c, F_SETFD, FD_CLOEXEC);
++    int one = 1;
++    setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
++    struct timeval tv = { 5, 0 };
++    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
++    setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+ }
+ 
+ static void *serve(void *arg)
+ {
+     (void)arg;
+-    for (;;) {
+-        int c = accept(srv_fd, NULL, NULL);
+-        if (atomic_load(&srv_stop)) { if (c >= 0) close(c); break; }
+-        if (c < 0) {
+-            if (errno == EINTR || errno == ECONNABORTED) continue;
+-            break;
++    int kq = kqueue();
++    if (kq < 0) {
++        for (;;) {
++            int c = accept(srv_fd, NULL, NULL);
++            if (atomic_load(&srv_stop)) { if (c >= 0) close(c); break; }
++            if (c < 0) { if (errno == EINTR || errno == ECONNABORTED) continue; break; }
++            set_conn_opts(c);
++            while (!atomic_load(&srv_stop) && serve_one(c) == 0) {}
++            close(c);
++        }
++        return NULL;
++    }
++    fcntl(kq, F_SETFD, FD_CLOEXEC);
++    struct kevent ch;
++    EV_SET(&ch, (uintptr_t)srv_fd, EVFILT_READ, EV_ADD, 0, 0, NULL);
++    kevent(kq, &ch, 1, NULL, 0, NULL);
++    int conns[MM_MAX_CONN];
++    for (int i = 0; i < MM_MAX_CONN; i++) conns[i] = -1;
++    while (!atomic_load(&srv_stop)) {
++        struct kevent ev[16];
++        int n = kevent(kq, NULL, 0, ev, 16, NULL);
++        if (atomic_load(&srv_stop)) break;
++        if (n < 0) { if (errno == EINTR) continue; break; }
++        for (int i = 0; i < n && !atomic_load(&srv_stop); i++) {
++            int fd = (int)ev[i].ident;
++            if (fd == srv_fd) {
++                int c = accept(srv_fd, NULL, NULL);
++                if (c < 0) continue;
++                set_conn_opts(c);
++                int slot = -1;
++                for (int k = 0; k < MM_MAX_CONN; k++) if (conns[k] < 0) { slot = k; break; }
++                if (slot < 0) {
++                    /* Pool full: serve one request and close so callers never hang. */
++                    (void)serve_one(c);
++                    close(c);
++                    continue;
++                }
++                struct kevent a;
++                EV_SET(&a, (uintptr_t)c, EVFILT_READ, EV_ADD, 0, 0, NULL);
++                if (kevent(kq, &a, 1, NULL, 0, NULL) != 0) { close(c); continue; }
++                conns[slot] = c;
++            } else {
++                if (serve_one(fd) != 0) {
++                    close(fd);
++                    for (int k = 0; k < MM_MAX_CONN; k++) if (conns[k] == fd) { conns[k] = -1; break; }
++                }
++            }
+         }
+-        int one = 1;
+-        setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+-        serve_one(c);
+-        close(c);
+     }
++    for (int k = 0; k < MM_MAX_CONN; k++) if (conns[k] >= 0) close(conns[k]);
++    close(kq);
+     return NULL;
+ }
+ 
++static void mm_pool_drop_all(void)
++{
++    for (int i = 0; i < MM_POOL_MAX; i++) {
++        uint64_t e = atomic_exchange_explicit(&mm_pool[i], 0u, memory_order_acq_rel);
++        if (e) close((int)(uint32_t)e);
++    }
++}
++
++static int mm_pool_take(pid_t hp)
++{
++    for (int i = 0; i < MM_POOL_MAX; i++) {
++        uint64_t e = atomic_load_explicit(&mm_pool[i], memory_order_acquire);
++        if (e && (pid_t)(e >> 32) == hp) {
++            if (atomic_compare_exchange_strong_explicit(&mm_pool[i], &e, 0u,
++                                                        memory_order_acq_rel, memory_order_relaxed))
++                return (int)(uint32_t)e;
++        }
++    }
++    return -1;
++}
++
++static void mm_pool_put(pid_t hp, int fd)
++{
++    if (hp <= 0 || fd < 0) { if (fd >= 0) close(fd); return; }
++    uint64_t val = ((uint64_t)(uint32_t)hp << 32) | (uint32_t)fd;
++    for (int i = 0; i < MM_POOL_MAX; i++) {
++        uint64_t zero = 0;
++        if (atomic_compare_exchange_strong_explicit(&mm_pool[i], &zero, val,
++                                                    memory_order_release, memory_order_relaxed))
++            return;
++    }
++    close(fd);
++}
++
+ static void sock_path(pid_t hp, char *out, size_t cap)
+ {
+     const char *d = getenv("TMPDIR");
+@@ -187,6 +282,7 @@ int mm_remote_start(void)
+ 
+ void mm_remote_stop(void)
+ {
++    mm_pool_drop_all();
+     if (!srv_running) return;
+     atomic_store(&srv_stop, 1);
+     /* wake accept() with a connection of our own (closing a listening socket does not wake it) */
+@@ -207,6 +303,7 @@ void mm_remote_stop(void)
+ /* The service thread does not survive fork(); the child listens on its own path. */
+ void mm_remote_fork_child(void)
+ {
++    mm_pool_drop_all();
+     if (!srv_running) return;
+     close(srv_fd);
+     srv_fd = -1;
+@@ -222,8 +319,7 @@ static int connect_host(pid_t hp)
+     sock_path(hp, path, sizeof path);
+     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+     if (fd < 0) return (int)LKD_HOST_ERR();
+-    int one = 1;
+-    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
++    set_conn_opts(fd);
+     struct sockaddr_un sa = { .sun_family = AF_UNIX };
+     snprintf(sa.sun_path, sizeof sa.sun_path, "%s", path);
+     if (connect(fd, (struct sockaddr *)&sa, sizeof sa) < 0) {
+@@ -239,15 +335,30 @@ int64_t mm_remote_rw_host(pid_t hp, uint64_t gva, void *buf, uint64_t n, int wri
+     uint64_t done = 0;
+     while (done < n) {
+         uint64_t c = n - done < CHUNK ? n - done : CHUNK;
+-        int fd = connect_host(hp);
+-        if (fd < 0) return done ? (int64_t)done : fd;
+         struct req q = { write ? OP_WRITE : OP_READ, force ? RF_FORCE : 0, gva + done, c };
+         struct rsp a;
+-        int bad = full_io(fd, &q, sizeof q, 1) || (write && full_io(fd, (char *)buf + done, c, 1)) ||
+-                  full_io(fd, &a, sizeof a, 0);
+-        if (!bad && !write && a.result > 0) bad = full_io(fd, (char *)buf + done, (size_t)a.result, 0);
+-        close(fd);
+-        if (bad) return done ? (int64_t)done : -LX_ESRCH;
++        int ok = 0;
++        for (int attempt = 0; attempt < 2; attempt++) {
++            int pooled = 1;
++            int fd = mm_pool_take(hp);
++            if (fd < 0) {
++                pooled = 0;
++                fd = connect_host(hp);
++                if (fd < 0) return done ? (int64_t)done : fd;
++            }
++            int bad = full_io(fd, &q, sizeof q, 1) || (write && full_io(fd, (char *)buf + done, c, 1)) ||
++                      full_io(fd, &a, sizeof a, 0);
++            if (!bad && !write && a.result > 0) bad = full_io(fd, (char *)buf + done, (size_t)a.result, 0);
++            if (bad) {
++                close(fd);
++                if (pooled && attempt == 0) continue;
++                return done ? (int64_t)done : -LX_ESRCH;
++            }
++            mm_pool_put(hp, fd);
++            ok = 1;
++            break;
++        }
++        if (!ok) return done ? (int64_t)done : -LX_ESRCH;
+         if (a.result < 0) return done ? (int64_t)done : a.result;
+         done += (uint64_t)a.result;
+         if ((uint64_t)a.result < c) break;
+@@ -257,22 +368,42 @@ int64_t mm_remote_rw_host(pid_t hp, uint64_t gva, void *buf, uint64_t n, int wri
+ 
+ char *mm_remote_maps_host(pid_t hp, size_t *len_out, int *err)
+ {
+-    int fd = connect_host(hp);
+-    if (fd < 0) { *err = fd; return NULL; }
+     struct req q = { OP_MAPS, 0, 0, 0 };
+     struct rsp a;
+     char *txt = NULL;
+-    if (full_io(fd, &q, sizeof q, 1) || full_io(fd, &a, sizeof a, 0)) { *err = -LX_ESRCH; goto out; }
+-    if (a.result < 0) { *err = (int)a.result; goto out; }
+-    txt = malloc((size_t)a.result + 1);
+-    if (!txt) { *err = -LX_ENOMEM; goto out; }
+-    if (full_io(fd, txt, (size_t)a.result, 0)) { free(txt); txt = NULL; *err = -LX_ESRCH; goto out; }
+-    txt[a.result] = 0;
+-    if (len_out) *len_out = (size_t)a.result;
+-    *err = 0;
+-out:
+-    close(fd);
+-    return txt;
++    for (int attempt = 0; attempt < 2; attempt++) {
++        int pooled = 1;
++        int fd = mm_pool_take(hp);
++        if (fd < 0) {
++            pooled = 0;
++            fd = connect_host(hp);
++            if (fd < 0) { *err = fd; return NULL; }
++        }
++        if (full_io(fd, &q, sizeof q, 1) || full_io(fd, &a, sizeof a, 0)) {
++            close(fd);
++            if (pooled && attempt == 0) continue;
++            *err = -LX_ESRCH;
++            return NULL;
++        }
++        if (a.result < 0) { mm_pool_put(hp, fd); *err = (int)a.result; return NULL; }
++        txt = malloc((size_t)a.result + 1);
++        if (!txt) { close(fd); *err = -LX_ENOMEM; return NULL; }
++        if (full_io(fd, txt, (size_t)a.result, 0)) {
++            free(txt);
++            txt = NULL;
++            close(fd);
++            if (pooled && attempt == 0) continue;
++            *err = -LX_ESRCH;
++            return NULL;
++        }
++        mm_pool_put(hp, fd);
++        txt[a.result] = 0;
++        if (len_out) *len_out = (size_t)a.result;
++        *err = 0;
++        return txt;
++    }
++    *err = -LX_ESRCH;
++    return NULL;
+ }
+ 
+ /* Resolve a guest pid: 0 = this process, > 0 host pid of another process, < 0 error. */
+@@ -280,11 +411,9 @@ static int64_t resolve(int32_t pid)
+ {
+     lkd_task *t = lkd_current();
+     if (t && t->proc && t->proc->pid == pid) return 0;
+-    lkd_proc_info *info = malloc(sizeof *info);
+-    if (!info) return -LX_ENOMEM;
+-    int r = lkd_proc_lookup(pid, info);
+-    int64_t hp = r < 0 ? r : (info->state == LKD_PS_ZOMBIE ? -LX_ESRCH : info->host_pid);
+-    free(info);
++    lkd_proc_info info;
++    int r = lkd_proc_lookup(pid, &info);
++    int64_t hp = r < 0 ? r : (info.state == LKD_PS_ZOMBIE ? -LX_ESRCH : info.host_pid);
+     if (hp > 0 && hp == getpid()) return 0;
+     return hp;
+ }
 diff --git a/lkd/src/mm/sys.c b/lkd/src/mm/sys.c
 index 5319f29..e7697fd 100644
 --- a/lkd/src/mm/sys.c
@@ -721,6 +1061,133 @@ index bdc8e30..d04dc3d 100644
  {
 +    atomic_store_explicit(&mm_any_watched, 0, memory_order_release);
      if (wbits) bitmap_map((void *)wbits);
+ }
+ 
+diff --git a/lkd/src/net/epoll.c b/lkd/src/net/epoll.c
+index 44903b6..e42ba40 100644
+--- a/lkd/src/net/epoll.c
++++ b/lkd/src/net/epoll.c
+@@ -529,7 +529,8 @@ static int64_t do_wait(lkd_task *t, int epfd, uint64_t evp, int maxevents, int64
+     if (!eo) return -LX_EBADF;
+     if (!EP(eo)) { lkd_fdobj_put(eo); return -LX_EINVAL; }
+     int cap = maxevents < 1024 ? maxevents : 1024;
+-    struct ready *rd = malloc((size_t)cap * sizeof *rd);
++    struct ready rd_stack[64];
++    struct ready *rd = cap <= 64 ? rd_stack : malloc((size_t)cap * sizeof *rd);
+     if (!rd) { lkd_fdobj_put(eo); return -LX_ENOMEM; }
+     int64_t ret;
+     for (;;) {
+@@ -552,7 +553,64 @@ static int64_t do_wait(lkd_task *t, int epfd, uint64_t evp, int maxevents, int64
+         if (w == 0) deadline = 0;               /* timed out: one last scan */
+     }
+ done:
+-    free(rd);
++    if (rd != rd_stack) free(rd);
++    lkd_fdobj_put(eo);
++    return ret;
++}
++
++/* Non-blocking fast check for epoll_wait/epoll_pwait/epoll_pwait2 on a vCPU worker.
++ * Returns >= 0 (ready count or 0 when timeout==0), negative -LX_E* error, or
++ * LKD_EPOLL_NEED_BLOCK when no events are ready yet and the caller must sleep. */
++int64_t lkd_epoll_try_inline(lkd_task *t, int epfd, uint64_t evp, int maxevents,
++                             int64_t timeout_arg, uint64_t sigmask, uint64_t sigsetsize,
++                             int is_pwait2)
++{
++    int zero_timeout = 0;
++    if (is_pwait2) {
++        if (timeout_arg != 0) {
++            struct lx_timespec ts;
++            if (lkd_user_read((uint64_t)timeout_arg, &ts, sizeof ts) < 0) return -LX_EFAULT;
++            if (!net_ts_valid(&ts)) return -LX_EINVAL;
++            zero_timeout = (ts.tv_sec == 0 && ts.tv_nsec == 0);
++        }
++    } else {
++        zero_timeout = ((int)timeout_arg == 0);
++    }
++    if (sigmask != 0) {
++        if (sigsetsize != 8) return -LX_EINVAL;
++        /* When sigmask is supplied and we have ready events, Linux returns without blocking
++         * and without modifying the permanent signal mask; validate readability first. */
++        uint64_t tmp_mask = 0;
++        if (lkd_user_read(sigmask, &tmp_mask, sizeof tmp_mask) < 0) return -LX_EFAULT;
++    }
++    if (maxevents <= 0 || maxevents > EP_MAX_EVENTS) return -LX_EINVAL;
++    if (lkd_mm_check_range(evp, (size_t)maxevents * sizeof(struct lx_epoll_event), 1) < 0) return -LX_EFAULT;
++    lkd_fdobj *eo = lkd_fd_get(t, epfd, NULL);
++    if (!eo) return -LX_EBADF;
++    if (!EP(eo)) { lkd_fdobj_put(eo); return -LX_EINVAL; }
++
++    int cap = maxevents < 1024 ? maxevents : 1024;
++    struct ready rd_stack[64];
++    struct ready *rd = cap <= 64 ? rd_stack : malloc((size_t)cap * sizeof *rd);
++    if (!rd) { lkd_fdobj_put(eo); return -LX_ENOMEM; }
++
++    int n = ep_collect(eo, rd, cap);
++    int64_t ret;
++    if (n > 0) {
++        ret = n;
++        for (int i = 0; i < n; i++) {
++            struct lx_epoll_event ev = { rd[i].events, rd[i].data };
++            if (lkd_user_write(evp + (uint64_t)i * sizeof ev, &ev, sizeof ev) < 0) {
++                ret = i ? i : -LX_EFAULT;
++                break;
++            }
++        }
++    } else if (zero_timeout) {
++        ret = 0;
++    } else {
++        ret = LKD_EPOLL_NEED_BLOCK;
++    }
++    if (rd != rd_stack) free(rd);
+     lkd_fdobj_put(eo);
+     return ret;
+ }
+diff --git a/lkd/src/net/wait.c b/lkd/src/net/wait.c
+index 2276091..b809259 100644
+--- a/lkd/src/net/wait.c
++++ b/lkd/src/net/wait.c
+@@ -213,15 +213,25 @@ static unsigned nofile_limit(lkd_task *t)
+ static int64_t do_poll(lkd_task *t, uint64_t ufds, uint64_t nfds, int64_t deadline)
+ {
+     if (nfds > nofile_limit(t)) return -LX_EINVAL;
++    struct lx_pollfd s_pfd[16];
++    struct pent s_pe[16];
++    struct pollfd s_hp[16];
+     struct lx_pollfd *pfd = NULL;
+     struct pent *pe = NULL;
+     struct pollfd *hp = NULL;
+     int64_t ret = 0;
+     if (nfds) {
+-        pfd = malloc(nfds * sizeof *pfd);
+-        pe = calloc(nfds, sizeof *pe);
+-        hp = malloc(nfds * sizeof *hp);
+-        if (!pfd || !pe || !hp) { ret = -LX_ENOMEM; goto out; }
++        if (nfds <= 16) {
++            pfd = s_pfd;
++            pe = s_pe;
++            memset(pe, 0, nfds * sizeof *pe);
++            hp = s_hp;
++        } else {
++            pfd = malloc(nfds * sizeof *pfd);
++            pe = calloc(nfds, sizeof *pe);
++            hp = malloc(nfds * sizeof *hp);
++            if (!pfd || !pe || !hp) { ret = -LX_ENOMEM; goto out; }
++        }
+         if (lkd_user_read(ufds, pfd, nfds * sizeof *pfd) < 0) { ret = -LX_EFAULT; goto out; }
+     }
+     unsigned nh = 0;
+@@ -277,9 +287,9 @@ static int64_t do_poll(lkd_task *t, uint64_t ufds, uint64_t nfds, int64_t deadli
+     }
+ out:
+     if (pe) for (uint64_t i = 0; i < nfds; i++) if (pe[i].o) lkd_fdobj_put(pe[i].o);
+-    free(pfd);
+-    free(pe);
+-    free(hp);
++    if (pfd != s_pfd) free(pfd);
++    if (pe != s_pe) free(pe);
++    if (hp != s_hp) free(hp);
+     return ret;
  }
  
 diff --git a/lkd/src/procfs/global.c b/lkd/src/procfs/global.c
@@ -799,6 +1266,605 @@ index 1a2e73c..d2b5fb3 100644
          uint32_t type = c.eax & 31, level = (c.eax >> 5) & 7, share = ((c.eax >> 14) & 0xfff) + 1;
          uint32_t line = (c.ebx & 0xfff) + 1, part = ((c.ebx >> 12) & 0x3ff) + 1, ways = (c.ebx >> 22) + 1, sets = c.ecx + 1;
          uint64_t size = (uint64_t)line * part * ways * sets;
+diff --git a/lkd/src/ptrace/life.c b/lkd/src/ptrace/life.c
+index 08b965d..8c94be7 100644
+--- a/lkd/src/ptrace/life.c
++++ b/lkd/src/ptrace/life.c
+@@ -19,16 +19,14 @@ int pt_resolve_tid(int32_t tid, int32_t *tgid, int32_t *host, uint32_t *uid, cha
+ {
+     lkd_tid_info ti;
+     if (tid <= 0 || lkd_tid_lookup(tid, &ti) < 0) return -LX_ESRCH;
+-    lkd_proc_info *pi = malloc(sizeof *pi);
+-    if (!pi) return -LX_ENOMEM;
+-    int r = lkd_proc_lookup(ti.tgid, pi);
++    lkd_proc_info pi;
++    int r = lkd_proc_lookup(ti.tgid, &pi);
+     if (r == 0) {
+         if (tgid) *tgid = ti.tgid;
+-        if (host) *host = pi->host_pid;
+-        if (uid) *uid = pi->uid;
++        if (host) *host = pi.host_pid;
++        if (uid) *uid = pi.uid;
+         if (state) *state = ti.state;
+     }
+-    free(pi);
+     return r < 0 ? -LX_ESRCH : 0;
+ }
+ 
+@@ -85,9 +83,8 @@ int lkd_ptrace_wait_has(lkd_task *waiter, int32_t sel_pid, unsigned options)
+         int32_t tid = atomic_load(&s->tid);
+         if (sel_pid > 0 && tid != sel_pid) continue;
+         if (sel_pid <= 0 && sel_pid != -1) {
+-            lkd_proc_info *pi = malloc(sizeof *pi);
+-            int ok = pi && lkd_proc_lookup(s->tgid, pi) == 0 && pi->pgid == pgrp_want;
+-            free(pi);
++            lkd_proc_info pi;
++            int ok = lkd_proc_lookup(s->tgid, &pi) == 0 && pi.pgid == pgrp_want;
+             if (!ok) continue;
+         }
+         if (!(options & LX_WALL) && ((tid != s->tgid) != !!(options & LX_WCLONE))) continue;
+@@ -105,8 +102,14 @@ static int cld_of_status(int st)
+ /* A tracee whose host process vanished without running its exit path (killed from outside, engine crash)
+  * would keep its tracer waiting for ever. Its end is reported as death by SIGKILL, the only thing known;
+  * the task module does the same for host children. */
+-static void reap_dead_tracees(lkd_task *waiter)
++static _Atomic int64_t g_last_reap_ns;
++
++static void reap_dead_tracees(lkd_task *waiter, int force)
+ {
++    int64_t now = lkd_host_mono_ns();
++    int64_t prev = atomic_load_explicit(&g_last_reap_ns, memory_order_relaxed);
++    if (!force && prev > 0 && now >= prev && (now - prev) < 50000000ll) return;
++    atomic_store_explicit(&g_last_reap_ns, now, memory_order_relaxed);
+     int32_t me = waiter->proc->pid;
+     int idx[PT_SLOTS], n = 0;
+     for (int i = 0; i < PT_SLOTS; i++) {
+@@ -118,9 +121,8 @@ static void reap_dead_tracees(lkd_task *waiter)
+     for (int k = 0; k < n; k++) {
+         struct pt_slot *s = pt_slot_at(idx[k]);
+         int32_t tgid = s->tgid, tid = atomic_load(&s->tid);
+-        lkd_proc_info *pi = malloc(sizeof *pi);
+-        int32_t ppid = pi && lkd_proc_lookup(tgid, pi) == 0 ? pi->ppid : -1;
+-        free(pi);
++        lkd_proc_info pi;
++        int32_t ppid = lkd_proc_lookup(tgid, &pi) == 0 ? pi.ppid : -1;
+         pt_lock();
+         if (atomic_load(&s->link) == PL_ATTACHED && atomic_load(&s->tid) == tid) {
+             s->stopped = 0;
+@@ -138,7 +140,7 @@ static void reap_dead_tracees(lkd_task *waiter)
+ int lkd_ptrace_wait_event(lkd_task *waiter, int32_t sel_pid, unsigned options, struct lkd_wait_event *ev)
+ {
+     if (!pt_table_ready()) return 0;
+-    reap_dead_tracees(waiter);
++    reap_dead_tracees(waiter, 0);
+     int32_t me = waiter->proc->pid;
+     int32_t pgrp_want = 0;
+     int32_t pgids[PT_SLOTS];
+@@ -152,9 +154,8 @@ int lkd_ptrace_wait_event(lkd_task *waiter, int32_t sel_pid, unsigned options, s
+             pgids[i] = -1;
+             uint32_t l = atomic_load(&s->link);
+             if ((l != PL_ATTACHED && l != PL_EXITED) || atomic_load(&s->tracer_pid) != me) continue;
+-            lkd_proc_info *pi = malloc(sizeof *pi);
+-            if (pi && lkd_proc_lookup(s->tgid, pi) == 0) pgids[i] = pi->pgid;
+-            free(pi);
++            lkd_proc_info pi;
++            if (lkd_proc_lookup(s->tgid, &pi) == 0) pgids[i] = pi.pgid;
+         }
+     }
+     int found = 0;
+@@ -215,20 +216,18 @@ int lkd_ptrace_check_access(lkd_task *caller, int32_t pid, unsigned mode)
+     (void)mode;
+     if (!caller || !caller->proc) return -LX_EPERM;
+     int32_t tgid = pid;
+-    lkd_proc_info *pi = malloc(sizeof *pi);
+-    if (!pi) return -LX_ENOMEM;
+-    int r = lkd_proc_lookup(pid, pi);
++    lkd_proc_info pi;
++    int r = lkd_proc_lookup(pid, &pi);
+     if (r < 0) {
+         lkd_tid_info ti;
+-        if (lkd_tid_lookup(pid, &ti) < 0 || lkd_proc_lookup(ti.tgid, pi) < 0) { free(pi); return -LX_ESRCH; }
++        if (lkd_tid_lookup(pid, &ti) < 0 || lkd_proc_lookup(ti.tgid, &pi) < 0) return -LX_ESRCH;
+         tgid = ti.tgid;
+     }
+-    if (tgid == caller->proc->pid) { free(pi); return 0; } /* same_thread_group() */
++    if (tgid == caller->proc->pid) return 0; /* same_thread_group() */
+     const struct lkd_creds *c = &caller->proc->cred;
+     int cap = (c->cap_eff >> CAP_SYS_PTRACE) & 1;
+-    int ok = (c->uid == pi->euid && c->uid == pi->uid && c->gid == pi->egid && c->gid == pi->gid);
+-    int dumpable = pi->dumpable == 1;
+-    free(pi);
++    int ok = (c->uid == pi.euid && c->uid == pi.uid && c->gid == pi.egid && c->gid == pi.gid);
++    int dumpable = pi.dumpable == 1;
+     if (!ok && !cap) return -LX_EPERM;
+     if (!dumpable && !cap) return -LX_EPERM;
+     return 0;
+@@ -257,9 +256,10 @@ void pt_tracer_gone(lkd_task *t, int whole_process)
+         s->mode = PM_CONT;
+         s->step = 0;
+         s->regs_dirty = s->fx_dirty = s->xs_dirty = s->si_dirty = s->mask_dirty = 0;
+-        if (s->stopped) {
+-            s->stopped = 0;
++        if (atomic_load_explicit(&s->stopped, memory_order_acquire)) {
++            atomic_store_explicit(&s->stopped, 0u, memory_order_release);
+             atomic_store(&s->link, PL_DETACHED); /* the parked tracee frees the slot */
++            pt_wake_stopped_slot(s);
+         } else {
+             pt_free_locked(i);
+         }
+diff --git a/lkd/src/ptrace/pt_priv.h b/lkd/src/ptrace/pt_priv.h
+index 14f3b83..f838107 100644
+--- a/lkd/src/ptrace/pt_priv.h
++++ b/lkd/src/ptrace/pt_priv.h
+@@ -50,7 +50,7 @@ struct pt_slot {
+     uint32_t mode;               /* PM_* of the last resume */
+     uint32_t step;               /* single-step requested at the last resume */
+     uint32_t trap;               /* PTRACE_INTERRUPT pending (seized only) */
+-    uint32_t stopped;            /* parked and controllable by the tracer */
++    _Atomic uint32_t stopped;    /* parked and controllable by the tracer (shared ulock address) */
+     uint32_t kind;               /* PK_* of the current or last stop */
+     int32_t code;                /* Linux exit_code: sig, SIGTRAP|0x80, (event << 8) | SIGTRAP */
+     uint32_t reported;           /* consumed by a wait without WNOWAIT (exit_code cleared) */
+@@ -87,8 +87,9 @@ int pt_find_tracee(int32_t tid);           /* lock-free hint: slot of tid in ATT
+ int pt_host_alive(int32_t host_pid);       /* host process exists and is not a zombie */
+ int pt_tid_alive(int32_t tid);             /* guest thread exists and is not dead (registry) */
+ /* Tracer -> tracee: make tid (in thread group tgid) re-read its slot. how: PT_WAKE_* bits. */
+-enum { PT_WAKE_SYNC = 1, PT_WAKE_KICK = 2, PT_WAKE_TRAP = 4 };
++enum { PT_WAKE_SYNC = 1, PT_WAKE_KICK = 2, PT_WAKE_TRAP = 4, PT_WAKE_SIGSTOP = 8 };
+ int pt_wake_tracee(int32_t tgid, int32_t tid, unsigned how);
++void pt_wake_stopped_slot(struct pt_slot *s);
+ /* Tracee -> tracer: SIGCHLD (CLD_TRAPPED or exit) and wake of the tracer process' wait4 callers. */
+ void pt_notify_tracer(int32_t tracer_pid, int32_t tracee_tid, uint32_t uid, int cld_code, int cld_status);
+ void pt_transport_init(void);
+diff --git a/lkd/src/ptrace/request.c b/lkd/src/ptrace/request.c
+index 4ea5fcb..11ae2bd 100644
+--- a/lkd/src/ptrace/request.c
++++ b/lkd/src/ptrace/request.c
+@@ -83,9 +83,8 @@ static int64_t do_traceme(lkd_task *t)
+     /* "real_parent->flags & PF_EXITING": the creator thread is gone, the call fails */
+     if (ttid != t->tid && !pt_tid_alive(ttid) && ttid != 1) return -LX_EPERM;
+     int32_t host = 0;
+-    lkd_proc_info *pi = malloc(sizeof *pi);
+-    if (pi && lkd_proc_lookup(tpid, pi) == 0) host = pi->host_pid;
+-    free(pi);
++    lkd_proc_info pi;
++    if (lkd_proc_lookup(tpid, &pi) == 0) host = pi.host_pid;
+     int i = pt_link(t->tid, t->proc->pid, getpid(), t->proc->cred.uid, tpid, ttid, host, 0, 0);
+     if (i < 0) return i;
+     L->slot = i;
+@@ -117,15 +116,8 @@ static int64_t do_attach(lkd_task *t, int64_t req, int32_t pid, uint64_t addr, u
+     int i = pt_link(pid, tgid, host, uid, t->proc->pid, t->tid, getpid(), opts, seize);
+     if (i < 0) return i;
+     atomic_fetch_or(&t->ptrace.flags, LKD_PT_TRACER);
+-    /* the tracee re-reads its slot (flags) before it can see the SIGSTOP */
+-    (void)pt_wake_tracee(tgid, pid, PT_WAKE_SYNC | PT_WAKE_KICK);
+-    if (!seize) {
+-        struct lx_siginfo si;
+-        memset(&si, 0, sizeof si);
+-        si.si_signo = LX_SIGSTOP;
+-        si.si_code = LX_SI_KERNEL; /* send_sig_info(SIGSTOP, SEND_SIG_PRIV, task) */
+-        (void)lkd_sig_send_tid(NULL, tgid, pid, LX_SIGSTOP, &si);
+-    }
++    /* Sync tracee flags and (for ATTACH) deliver SIGSTOP in one famsvc RPC. */
++    (void)pt_wake_tracee(tgid, pid, PT_WAKE_SYNC | PT_WAKE_KICK | (!seize ? PT_WAKE_SIGSTOP : 0u));
+     return 0;
+ }
+ 
+@@ -158,12 +150,11 @@ static int64_t regset_get(lkd_task *t, int32_t pid, uint64_t nt, uint64_t uiov,
+     default: return -LX_EINVAL; /* no such regset in the x86-64 view (NT_PRXFPREG is 32-bit only) */
+     }
+     if (iov.iov_len % elem) return -LX_EINVAL;
+-    uint8_t *buf = malloc(PT_XS_MAX);
+-    if (!buf) return -LX_ENOMEM;
++    uint8_t buf[PT_XS_MAX];
+     uint64_t len = 0;
+     int64_t r = 0;
+     i = check_attach(t, pid, 0);
+-    if (i < 0) { free(buf); return i; }
++    if (i < 0) return i;
+     struct pt_slot *s = pt_slot_at(i);
+     if (nt == LX_NT_X86_XSTATE) full = s->xs_ok ? s->xs_len : 0;
+     len = iov.iov_len < full ? iov.iov_len : full;
+@@ -180,7 +171,6 @@ static int64_t regset_get(lkd_task *t, int32_t pid, uint64_t nt, uint64_t uiov,
+     }
+     pt_unlock();
+     if (!r && len) r = uw(iov.iov_base, buf, len);
+-    free(buf);
+     if (r) return r;
+     iov.iov_len = len;
+     return uw(uiov + 8, &iov.iov_len, 8);
+@@ -204,20 +194,19 @@ static int64_t regset_set(lkd_task *t, int32_t pid, uint64_t nt, uint64_t uiov)
+     }
+     if (iov.iov_len % 8) return -LX_EINVAL;
+     if (nt == LX_NT_X86_IO_BITMAP) return -LX_EOPNOTSUPP; /* no ->set: copy_regset_from_user() */
+-    uint8_t *buf = malloc(PT_XS_MAX);
+-    if (!buf) return -LX_ENOMEM;
++    uint8_t buf[PT_XS_MAX];
+     i = check_attach(t, pid, 0);
+-    if (i < 0) { free(buf); return i; }
++    if (i < 0) return i;
+     struct pt_slot *s = pt_slot_at(i);
+     if (nt == LX_NT_X86_XSTATE) full = s->xs_ok ? s->xs_len : 0;
+     uint64_t len = iov.iov_len < full ? iov.iov_len : full;
+     uint32_t xs_len = s->xs_len;
+     pt_unlock();
+     if (len > PT_XS_MAX) len = PT_XS_MAX;
+-    if (len && (e = ur(iov.iov_base, buf, len))) { free(buf); return e; }
++    if (len && (e = ur(iov.iov_base, buf, len))) return e;
+     int64_t r = 0;
+     i = check_attach(t, pid, 0);
+-    if (i < 0) { free(buf); return i; }
++    if (i < 0) return i;
+     s = pt_slot_at(i);
+     if (nt == LX_NT_PRSTATUS) {
+         if (len) {
+@@ -255,7 +244,6 @@ static int64_t regset_set(lkd_task *t, int32_t pid, uint64_t nt, uint64_t uiov)
+         }
+     }
+     pt_unlock();
+-    free(buf);
+     if (r) return r;
+     iov.iov_len = len;
+     return uw(uiov + 8, &iov.iov_len, 8);
+@@ -269,7 +257,6 @@ static int64_t do_resume(lkd_task *t, int32_t pid, int64_t req, uint64_t data)
+     if (i < 0) return i;
+     struct pt_slot *s = pt_slot_at(i);
+     int64_t r = 0;
+-    int32_t tgid = s->tgid;
+     int step = req == LX_PTRACE_SINGLESTEP || req == LX_PTRACE_SYSEMU_SINGLESTEP;
+     if (!valid_signal(data)) r = -LX_EIO;
+     else if (req == LX_PTRACE_SINGLEBLOCK) r = -LX_EIO; /* no branch trace in the engine */
+@@ -287,10 +274,10 @@ static int64_t do_resume(lkd_task *t, int32_t pid, int64_t req, uint64_t data)
+     s->step = (uint32_t)step;
+     s->resume_sig = (int32_t)data;
+     s->resumed_seq = s->seq;
+-    s->stopped = 0;
++    atomic_store_explicit(&s->stopped, 0u, memory_order_release);
+     pt_stats_g.resumes++;
+     pt_unlock();
+-    (void)pt_wake_tracee(tgid, pid, 0);
++    pt_wake_stopped_slot(s);
+     return 0;
+ }
+ 
+@@ -300,29 +287,80 @@ static int64_t do_detach(lkd_task *t, int32_t pid, uint64_t data)
+     if (i < 0) return i;
+     struct pt_slot *s = pt_slot_at(i);
+     if (!valid_signal(data)) { pt_unlock(); return -LX_EIO; }
+-    int32_t tgid = s->tgid;
+     s->mode = PM_CONT;
+     s->step = 0;
+     s->resume_sig = (int32_t)data;
+-    s->stopped = 0;
++    atomic_store_explicit(&s->stopped, 0u, memory_order_release);
+     atomic_store(&s->link, PL_DETACHED); /* the parked tracee applies pending commands, then frees the slot */
+     pt_unlock();
+-    (void)pt_wake_tracee(tgid, pid, 0);
++    pt_wake_stopped_slot(s);
+     return 0;
+ }
+ 
++/* Lock-free thread-local 32-slot (128 KiB) direct-mapped 4 KiB read-ahead cache for
++ * PTRACE_PEEKTEXT/PEEKDATA on a stopped tracee. Validated by (inval_gen, tgid, tracee_tid,
++ * slot gen, stop seq, page) and invalidated across all threads on any POKE* write via
++ * g_peek_inval_gen. Turns 512 remote reads/page into 1 with O(1) lookup and zero locks. */
++#define PT_PEEK_CACHE_SLOTS 32u
++#define PT_PEEK_PAGE_SIZE 4096u
++struct pt_peek_cache_slot {
++    uint64_t inval_gen;
++    int32_t tgid, tid;
++    uint32_t gen;
++    uint64_t seq;
++    uint64_t page;
++    uint32_t valid_len;
++    uint8_t data[PT_PEEK_PAGE_SIZE];
++};
++static _Atomic uint64_t g_peek_inval_gen = 1;
++static _Thread_local struct pt_peek_cache_slot tl_peek_cache[PT_PEEK_CACHE_SLOTS];
++
+ static int64_t do_peekpoke(lkd_task *t, int32_t pid, int64_t req, uint64_t addr, uint64_t data)
+ {
+     int i = check_attach(t, pid, 0);
+     if (i < 0) return i;
+-    int32_t tgid = pt_slot_at(i)->tgid;
++    struct pt_slot *s = pt_slot_at(i);
++    int32_t tgid = s->tgid;
++    uint32_t gen = s->gen;
++    uint64_t seq = s->seq;
+     pt_unlock();
+     if (req == LX_PTRACE_PEEKTEXT || req == LX_PTRACE_PEEKDATA) {
+         uint64_t w = 0;
++        uint64_t page = addr & ~(uint64_t)(PT_PEEK_PAGE_SIZE - 1u);
++        uint32_t off = (uint32_t)(addr - page);
++        if (off <= PT_PEEK_PAGE_SIZE - 8u) {
++            uint64_t igen = atomic_load_explicit(&g_peek_inval_gen, memory_order_acquire);
++            struct pt_peek_cache_slot *c = &tl_peek_cache[(page >> 12) & (PT_PEEK_CACHE_SLOTS - 1u)];
++            if (c->valid_len >= off + 8u && c->inval_gen == igen &&
++                c->tgid == tgid && c->tid == pid &&
++                c->gen == gen && c->seq == seq && c->page == page) {
++                memcpy(&w, c->data + off, 8);
++                return uw(data, &w, 8);
++            }
++
++            uint8_t tmp[PT_PEEK_PAGE_SIZE];
++            int64_t got = lkd_mm_remote_read(tgid, page, tmp, PT_PEEK_PAGE_SIZE);
++            if (got >= (int64_t)(off + 8u)) {
++                memcpy(&w, tmp + off, 8);
++                uint64_t igen2 = atomic_load_explicit(&g_peek_inval_gen, memory_order_acquire);
++                if (igen2 == igen) {
++                    c->inval_gen = igen;
++                    c->tgid = tgid;
++                    c->tid = pid;
++                    c->gen = gen;
++                    c->seq = seq;
++                    c->page = page;
++                    c->valid_len = (uint32_t)got;
++                    memcpy(c->data, tmp, (size_t)got);
++                }
++                return uw(data, &w, 8);
++            }
++        }
+         int64_t n = lkd_mm_remote_read(tgid, addr, &w, 8);
+         if (n != 8) return -LX_EIO;
+         return uw(data, &w, 8);
+     }
++    atomic_fetch_add_explicit(&g_peek_inval_gen, 1, memory_order_acq_rel);
+     int64_t n = lkd_mm_remote_write(tgid, addr, &data, 8);
+     return n == 8 ? 0 : -LX_EIO;
+ }
+diff --git a/lkd/src/ptrace/stop.c b/lkd/src/ptrace/stop.c
+index 98622e7..34bd9bb 100644
+--- a/lkd/src/ptrace/stop.c
++++ b/lkd/src/ptrace/stop.c
+@@ -14,6 +14,7 @@
+  * imported from HL proc_ptrace.c trace_stop(): the publish / park-on-notification / re-read shape, and
+  * the "tracer disconnect resumes the tracee with its signal suppressed" rule.
+  */
++#include <os/os_sync_wait_on_address.h>
+ #include <poll.h>
+ #include <unistd.h>
+ 
+@@ -176,9 +177,8 @@ int pt_do_stop(lkd_task *t, const struct pt_stop_req *rq, struct pt_resume *out)
+     memset(&r, 0, sizeof r);
+     int regs_ok = ops->get_regs(t, &r) == 0;
+     if (regs_ok) patch_view(rq, &r);
+-    uint8_t *xs = malloc(PT_XS_MAX);
+-    if (!xs) return 0;
+-    memset(xs, 0, PT_XS_MAX);
++    uint8_t xs[PT_XS_MAX];
++    memset(xs, 0, sizeof xs);
+     size_t xlen = PT_XS_MAX;
+     int xs_ok = ops->get_fp(t, LKD_FP_XSAVE, xs, &xlen) == 0;
+     uint8_t fx[512];
+@@ -201,7 +201,6 @@ int pt_do_stop(lkd_task *t, const struct pt_stop_req *rq, struct pt_resume *out)
+     struct pt_slot *s = pt_slot_at(i);
+     if (atomic_load(&s->link) != PL_ATTACHED || atomic_load(&s->tid) != t->tid || s->gen != gen) {
+         pt_unlock();
+-        free(xs);
+         pt_sync_flags(t);
+         return 0;
+     }
+@@ -243,14 +242,13 @@ int pt_do_stop(lkd_task *t, const struct pt_stop_req *rq, struct pt_resume *out)
+     s->resume_sig = 0;
+     s->seq++;
+     s->reported = 0;
+-    s->stopped = 1;
++    atomic_store_explicit(&s->stopped, 1u, memory_order_release);
+     int32_t tracer_pid = atomic_load(&s->tracer_pid);
+     uint32_t uid = s->uid;
+     int why = (int)s->why;
+     int code = s->code;
+     pt_stats_g.stops++;
+     pt_unlock();
+-    free(xs);
+ 
+     atomic_fetch_or(&t->ptrace.flags, LKD_PT_STOPPED);
+     lkd_registry_publish(t);
+@@ -270,15 +268,15 @@ int pt_do_stop(lkd_task *t, const struct pt_stop_req *rq, struct pt_resume *out)
+             detached = 1; /* the slot was recycled under us: nobody controls this task any more */
+         } else if (atomic_load(&s->link) == PL_DETACHED) {
+             detached = 1;
+-        } else if (!s->stopped) {
++        } else if (!atomic_load_explicit(&s->stopped, memory_order_acquire)) {
+             resumed = 1;
+         } else if (!rq->ignore_fatal && (atomic_load(&t->flags) & LKD_TF_FATAL)) {
+-            s->stopped = 0;
++            atomic_store_explicit(&s->stopped, 0u, memory_order_release);
+             killed = 1;
+-        } else if ((L->tick++ % 8) == 7 && tracer_dead(s)) {
++        } else if ((L->tick++ % 50) == 49 && tracer_dead(s)) {
+             /* the tracer's host process vanished without running its exit path */
+             s->resume_sig = 0;
+-            s->stopped = 0;
++            atomic_store_explicit(&s->stopped, 0u, memory_order_release);
+             atomic_store(&s->link, PL_DETACHED);
+             detached = 1;
+             if (s->options & LX_PTRACE_O_EXITKILL) killed = 2;
+@@ -310,8 +308,11 @@ int pt_do_stop(lkd_task *t, const struct pt_stop_req *rq, struct pt_resume *out)
+         }
+         pt_unlock();
+         if (killed) { result = -1; break; }
+-        struct pollfd p = { .fd = t->wake_rd, .events = POLLIN };
+-        if (poll(&p, 1, 100) > 0) { char b[64]; while (read(t->wake_rd, b, sizeof b) > 0) { } }
++        /* Park directly on shared s->stopped via ulock (zero famsvc/pipe overhead on resume/detach).
++         * 2 ms timeout keeps SIGKILL & dead-tracer detection responsive. */
++        os_sync_wait_on_address_with_timeout(&s->stopped, 1u, sizeof(uint32_t),
++                                             OS_SYNC_WAIT_ON_ADDRESS_SHARED,
++                                             OS_CLOCK_MACH_ABSOLUTE_TIME, 2000000ULL);
+     }
+     if (result > 0 && !rq->ignore_fatal && (atomic_load(&t->flags) & LKD_TF_FATAL)) result = -1;
+     atomic_fetch_and(&t->ptrace.flags, ~LKD_PT_STOPPED);
+diff --git a/lkd/src/ptrace/transport.c b/lkd/src/ptrace/transport.c
+index 44ae1d0..ad8504e 100644
+--- a/lkd/src/ptrace/transport.c
++++ b/lkd/src/ptrace/transport.c
+@@ -15,6 +15,7 @@
+  */
+ #include <fcntl.h>
+ #include <libproc.h>
++#include <os/os_sync_wait_on_address.h>
+ #include <sys/sysctl.h>
+ #include <signal.h>
+ #include <sys/mman.h>
+@@ -29,7 +30,12 @@
+ #define OP_WAKE (LKD_FAMSVC_OP_PTRACE_FIRST + 0)
+ #define OP_NOTIFY (LKD_FAMSVC_OP_PTRACE_FIRST + 1)
+ 
+-struct pt_hdr { uint64_t magic; uint32_t version, nslots, stride, hdr; };
++struct pt_hdr {
++    uint64_t magic;
++    uint32_t version, nslots, stride, hdr;
++    _Atomic uint32_t lock_word;      /* 0=free, 1=locked, 2=contended */
++    _Atomic int32_t lock_owner_host; /* host pid of current holder (dead-owner recovery) */
++};
+ 
+ static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;      /* rank LKD_RANK_PTRACE */
+ static pthread_mutex_t g_attach_mu = PTHREAD_MUTEX_INITIALIZER;
+@@ -58,6 +64,8 @@ static int map_fd(int fd, int fresh)
+         h->nslots = PT_SLOTS;
+         h->stride = (uint32_t)stride();
+         h->hdr = PT_HDR;
++        atomic_store(&h->lock_word, 0);
++        atomic_store(&h->lock_owner_host, 0);
+         atomic_thread_fence(memory_order_release);
+         h->magic = PT_MAGIC;
+     } else if (h->magic != PT_MAGIC || h->version != PT_VERSION || h->nslots != PT_SLOTS ||
+@@ -102,25 +110,76 @@ out:
+     return r;
+ }
+ 
+-/* imported from HL proc_ptrace.c lock_state()/unlock_state(): local mutex, then the byte lock that the
+- * host kernel drops if the holder dies. */
++/* Shared-memory futex mutex in pt_hdr (zero fcntl syscalls uncontended) with
++ * dead-owner recovery if a holder host process dies unexpectedly. */
+ void pt_lock(void)
+ {
+     pthread_mutex_lock(&g_mu);
+-    struct flock fl = { .l_start = 0, .l_len = 1, .l_type = F_WRLCK, .l_whence = SEEK_SET };
+-    while (fcntl(g_fd, F_SETLKW, &fl) < 0) {
+-        if (errno == EINTR) continue;
+-        lkd_log_once("ptrace: table lock failed (errno %d); continuing with the local lock only", errno);
+-        break;
++    struct pt_hdr *h = (struct pt_hdr *)g_map;
++    if (!h) { atomic_thread_fence(memory_order_acquire); return; }
++    int32_t me = (int32_t)getpid();
++    uint32_t expected = 0;
++    if (atomic_compare_exchange_strong_explicit(&h->lock_word, &expected, 1u,
++                                                memory_order_acquire, memory_order_relaxed)) {
++        atomic_store_explicit(&h->lock_owner_host, me, memory_order_relaxed);
++        return;
++    }
++    for (int spin = 0; spin < 64; spin++) {
++        expected = 0;
++        if (atomic_compare_exchange_weak_explicit(&h->lock_word, &expected, 1u,
++                                                  memory_order_acquire, memory_order_relaxed)) {
++            atomic_store_explicit(&h->lock_owner_host, me, memory_order_relaxed);
++            return;
++        }
++#if defined(__x86_64__)
++        __asm__ volatile("pause" ::: "memory");
++#endif
++    }
++    for (;;) {
++        uint32_t st = atomic_load_explicit(&h->lock_word, memory_order_relaxed);
++        if (st == 0) {
++            expected = 0;
++            if (atomic_compare_exchange_weak_explicit(&h->lock_word, &expected, 2u,
++                                                      memory_order_acquire, memory_order_relaxed)) {
++                atomic_store_explicit(&h->lock_owner_host, me, memory_order_relaxed);
++                return;
++            }
++            continue;
++        }
++        if (st == 1) {
++            expected = 1;
++            atomic_compare_exchange_weak_explicit(&h->lock_word, &expected, 2u,
++                                                  memory_order_relaxed, memory_order_relaxed);
++        }
++        int r = os_sync_wait_on_address_with_timeout(&h->lock_word, 2u, sizeof(uint32_t),
++                                                     OS_SYNC_WAIT_ON_ADDRESS_SHARED,
++                                                     OS_CLOCK_MACH_ABSOLUTE_TIME, 2000000ULL);
++        if (r < 0 && errno == ETIMEDOUT) {
++            int32_t owner = atomic_load_explicit(&h->lock_owner_host, memory_order_relaxed);
++            if (owner > 0 && owner != me && !pt_host_alive(owner)) {
++                /* Holder died while holding the shared lock; break it cleanly. */
++                atomic_store_explicit(&h->lock_owner_host, 0, memory_order_relaxed);
++                atomic_store_explicit(&h->lock_word, 0u, memory_order_release);
++                os_sync_wake_by_address_all(&h->lock_word, sizeof(uint32_t),
++                                            OS_SYNC_WAKE_BY_ADDRESS_SHARED);
++            }
++        }
+     }
+-    atomic_thread_fence(memory_order_acquire);
+ }
+ 
+ void pt_unlock(void)
+ {
+-    atomic_thread_fence(memory_order_release);
+-    struct flock fl = { .l_start = 0, .l_len = 1, .l_type = F_UNLCK, .l_whence = SEEK_SET };
+-    while (fcntl(g_fd, F_SETLK, &fl) < 0 && errno == EINTR) { }
++    struct pt_hdr *h = (struct pt_hdr *)g_map;
++    if (h) {
++        atomic_store_explicit(&h->lock_owner_host, 0, memory_order_relaxed);
++        uint32_t prev = atomic_exchange_explicit(&h->lock_word, 0u, memory_order_release);
++        if (prev == 2u) {
++            os_sync_wake_by_address_any(&h->lock_word, sizeof(uint32_t),
++                                        OS_SYNC_WAKE_BY_ADDRESS_SHARED);
++        }
++    } else {
++        atomic_thread_fence(memory_order_release);
++    }
+     pthread_mutex_unlock(&g_mu);
+ }
+ 
+@@ -203,6 +262,13 @@ static int wake_local(lkd_task *t, unsigned how)
+ {
+     if (how & PT_WAKE_SYNC) pt_sync_flags(t);
+     if (how & PT_WAKE_TRAP) atomic_fetch_or(&t->flags, LKD_TF_TRACE_STOP);
++    if (how & PT_WAKE_SIGSTOP) {
++        struct lx_siginfo si;
++        memset(&si, 0, sizeof si);
++        si.si_signo = LX_SIGSTOP;
++        si.si_code = LX_SI_KERNEL;
++        (void)lkd_sig_send_task(t, LX_SIGSTOP, &si, 1);
++    }
+     lkd_task_wake(t);
+     if ((how & PT_WAKE_KICK) && lkd_engine() && lkd_engine()->kick) lkd_engine()->kick(t);
+     return 0;
+@@ -222,6 +288,12 @@ static void op_wake(lkd_famsvc_msg *req, lkd_famsvc_msg *resp)
+     lkd_task_put(t);
+ }
+ 
++void pt_wake_stopped_slot(struct pt_slot *s)
++{
++    if (!s) return;
++    os_sync_wake_by_address_all(&s->stopped, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_SHARED);
++}
++
+ int pt_wake_tracee(int32_t tgid, int32_t tid, unsigned how)
+ {
+     pt_stats_g.wakes++;
+diff --git a/lkd/src/sig/famsvc.c b/lkd/src/sig/famsvc.c
+index 11c0c0d..1e4d93a 100644
+--- a/lkd/src/sig/famsvc.c
++++ b/lkd/src/sig/famsvc.c
+@@ -749,12 +749,10 @@ int lkd_famsvc_call(int32_t host_pid, lkd_famsvc_msg *req, lkd_famsvc_msg *resp,
+ 
+ int lkd_famsvc_call_pid(int32_t guest_pid, lkd_famsvc_msg *req, lkd_famsvc_msg *resp, int timeout_ms)
+ {
+-    lkd_proc_info *pi = malloc(sizeof *pi);
+-    if (!pi) return -LX_ENOMEM;
+-    int r = lkd_proc_lookup(guest_pid, pi);
+-    int32_t host = pi->host_pid;
+-    char state = pi->state;
+-    free(pi);
++    lkd_proc_info pi;
++    int r = lkd_proc_lookup(guest_pid, &pi);
++    int32_t host = pi.host_pid;
++    char state = pi.state;
+     if (r < 0 || host <= 0 || state == LKD_PS_ZOMBIE || state == LKD_PS_DEAD) {
+         if (resp) { memset(resp, 0, sizeof *resp); }
+         return -LX_ESRCH;
 diff --git a/lkd/src/sig/futex.c b/lkd/src/sig/futex.c
 index 60d54bc..cd9baff 100644
 --- a/lkd/src/sig/futex.c
@@ -1424,9 +2490,18 @@ index 60d54bc..cd9baff 100644
                      int err = 0;
                      int done = pi_handoff_locked(T, b, &k, uaddr, uval, LX_FUTEX_OWNER_DIED, &err);
 diff --git a/lkd/src/sig/ntsync.c b/lkd/src/sig/ntsync.c
-index 6fbf681..741601c 100644
+index 6fbf681..ac35043 100644
 --- a/lkd/src/sig/ntsync.c
 +++ b/lkd/src/sig/ntsync.c
+@@ -515,7 +515,7 @@ static int64_t create(lkd_task *t, struct nt_file *dev, uint32_t type, uint32_t
+     return fd;
+ }
+ 
+-static int64_t wait_objs(lkd_task *t, struct nt_file *dev, uint64_t arg, int all)
++static int64_t wait_objs(lkd_task *t, struct nt_file *dev, uint64_t arg, int all, int nonblock_only)
+ {
+     struct nt_wait_args a;
+     if (lkd_user_read(arg, &a, sizeof a) < 0) return -LX_EFAULT;
 @@ -527,15 +527,16 @@ static int64_t wait_objs(lkd_task *t, struct nt_file *dev, uint64_t arg, int all
      if (a.alert && fd_object(t, (int)a.alert, &alert, &agen) < 0) return -LX_EINVAL;
  
@@ -1447,7 +2522,7 @@ index 6fbf681..741601c 100644
      lock();
      int64_t ret = 0;
      for (uint32_t i = 0; i < a.count && !ret; i++) {
-@@ -549,10 +550,33 @@ static int64_t wait_objs(lkd_task *t, struct nt_file *dev, uint64_t arg, int all
+@@ -549,10 +550,34 @@ static int64_t wait_objs(lkd_task *t, struct nt_file *dev, uint64_t arg, int all
          if (!o || o->dev != dev->slot) ret = -LX_EINVAL;
      }
      if (!live(dev->slot, dev->gen, NT_DEV)) ret = -LX_EINVAL;
@@ -1463,6 +2538,7 @@ index 6fbf681..741601c 100644
 +    }
 +    if (deadline == 0 || (deadline > 0 && lkd_host_mono_ns() >= deadline)) { unlock(); return -LX_ETIMEDOUT; }
 +    unlock();
++    if (nonblock_only) return LKD_NTSYNC_NEED_BLOCK;
 +
 +    /* Slow path: allocate shared sleeper outside g_nt->lock, then re-validate and re-check. */
 +    struct fx_sleeper *sl = sig_shared_sleeper_get(t);
@@ -1482,6 +2558,36 @@ index 6fbf681..741601c 100644
      if (try_now(all, s, a.count, alert, a.owner, &index, &err)) {
          unlock();
          sig_shared_sleeper_put(sl);
+@@ -602,12 +627,27 @@ static int64_t dev_ioctl(lkd_task *t, lkd_fdobj *fo, uint32_t cmd, uint64_t arg)
+     case NTSYNC_IOC_CREATE_EVENT:
+         if (lkd_user_read(arg, v, 8) < 0) return -LX_EFAULT;
+         return create(t, dev, NT_EVENT, !!v[0], !!v[1], 0);
+-    case NTSYNC_IOC_WAIT_ANY: return wait_objs(t, dev, arg, 0);
+-    case NTSYNC_IOC_WAIT_ALL: return wait_objs(t, dev, arg, 1);
++    case NTSYNC_IOC_WAIT_ANY: return wait_objs(t, dev, arg, 0, 0);
++    case NTSYNC_IOC_WAIT_ALL: return wait_objs(t, dev, arg, 1, 0);
+     }
+     return -LX_ENOTTY;
+ }
+ 
++int64_t lkd_ntsync_try_inline(lkd_task *t, int fd, uint32_t cmd, uint64_t arg)
++{
++    if (cmd != NTSYNC_IOC_WAIT_ANY && cmd != NTSYNC_IOC_WAIT_ALL)
++        return LKD_NTSYNC_NEED_BLOCK;
++    lkd_fdobj *fo = lkd_fd_get(t, fd, NULL);
++    if (!fo) return -LX_EBADF;
++    if (fo->ops != &g_dev_ops) {
++        lkd_fdobj_put(fo);
++        return LKD_NTSYNC_NEED_BLOCK;
++    }
++    int64_t ret = wait_objs(t, fo->priv, arg, cmd == NTSYNC_IOC_WAIT_ALL, 1);
++    lkd_fdobj_put(fo);
++    return ret;
++}
++
+ /* ---- object ioctls ------------------------------------------------------------------------------ */
+ 
+ static int64_t obj_ioctl(lkd_task *t, lkd_fdobj *fo, uint32_t cmd, uint64_t arg)
 diff --git a/lkd/src/task/clone.c b/lkd/src/task/clone.c
 index ad743aa..0d52ad5 100644
 --- a/lkd/src/task/clone.c
@@ -1497,6 +2603,170 @@ index ad743aa..0d52ad5 100644
      atomic_fetch_and(&t->flags, ~(LKD_TF_EXITING | LKD_TF_EXEC | LKD_TF_IN_BLOCK));
      fam_lock();
      struct fam_proc *r = fam_proc_find(pid);
+diff --git a/lkd/src/task/family.c b/lkd/src/task/family.c
+index 56909df..b2ebe74 100644
+--- a/lkd/src/task/family.c
++++ b/lkd/src/task/family.c
+@@ -8,9 +8,11 @@
+  * run (Linux reuses pids after wrap; a run never gets near 2^30 ids).
+  */
+ #include <fcntl.h>
++#include <os/os_sync_wait_on_address.h>
+ #include <stdlib.h>
+ #include <sys/mman.h>
+ #include <sys/stat.h>
++#include <sys/sysctl.h>
+ #include <unistd.h>
+ 
+ #include "task_priv.h"
+@@ -27,6 +29,9 @@ struct fam_hdr {
+     char hostname[65];
+     char domainname[65];
+     int32_t child_reaper;          /* pid of the family's init, 0 until its first process is registered */
++    _Atomic uint32_t wseq;         /* odd while a writer holds fam_lock, even when stable */
++    _Atomic uint32_t lock_word;    /* 0=free, 1=locked, 2=contended */
++    _Atomic int32_t lock_owner_host;
+ };
+ 
+ static struct fam_hdr *g_hdr;
+@@ -150,17 +155,86 @@ uint32_t lkd_pid_peek(void)
+     return (uint32_t)atomic_load(&g_hdr->next_pid);
+ }
+ 
++static int fam_host_alive(int32_t host_pid)
++{
++    if (host_pid <= 0) return 0;
++    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, host_pid };
++    struct kinfo_proc kp;
++    size_t len = sizeof kp;
++    memset(&kp, 0, sizeof kp);
++    if (sysctl(mib, 4, &kp, &len, NULL, 0) == 0 && len >= sizeof kp)
++        return kp.kp_proc.p_stat != SZOMB && kp.kp_proc.p_pid == host_pid;
++    return 0;
++}
++
+ void fam_lock(void)
+ {
+     pthread_mutex_lock(&g_mutex);
+-    struct flock fl = { .l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 0, .l_len = 1 };
+-    while (fcntl(g_fd, F_SETLKW, &fl) < 0 && errno == EINTR) { }
++    if (g_hdr) {
++        int32_t me = (int32_t)getpid();
++        uint32_t expected = 0;
++        if (!atomic_compare_exchange_strong_explicit(&g_hdr->lock_word, &expected, 1u,
++                                                     memory_order_acquire, memory_order_relaxed)) {
++            int acquired = 0;
++            for (int spin = 0; spin < 64; spin++) {
++                expected = 0;
++                if (atomic_compare_exchange_weak_explicit(&g_hdr->lock_word, &expected, 1u,
++                                                          memory_order_acquire, memory_order_relaxed)) {
++                    acquired = 1;
++                    break;
++                }
++#if defined(__x86_64__)
++                __asm__ volatile("pause" ::: "memory");
++#endif
++            }
++            while (!acquired) {
++                uint32_t st = atomic_load_explicit(&g_hdr->lock_word, memory_order_relaxed);
++                if (st == 0) {
++                    expected = 0;
++                    if (atomic_compare_exchange_weak_explicit(&g_hdr->lock_word, &expected, 2u,
++                                                              memory_order_acquire, memory_order_relaxed)) {
++                        acquired = 1;
++                        break;
++                    }
++                    continue;
++                }
++                if (st == 1) {
++                    expected = 1;
++                    atomic_compare_exchange_weak_explicit(&g_hdr->lock_word, &expected, 2u,
++                                                          memory_order_relaxed, memory_order_relaxed);
++                }
++                int r = os_sync_wait_on_address_with_timeout(&g_hdr->lock_word, 2u, sizeof(uint32_t),
++                                                             OS_SYNC_WAIT_ON_ADDRESS_SHARED,
++                                                             OS_CLOCK_MACH_ABSOLUTE_TIME, 2000000ULL);
++                if (r < 0 && errno == ETIMEDOUT) {
++                    int32_t owner = atomic_load_explicit(&g_hdr->lock_owner_host, memory_order_relaxed);
++                    if (owner > 0 && owner != me && !fam_host_alive(owner)) {
++                        atomic_store_explicit(&g_hdr->lock_owner_host, 0, memory_order_relaxed);
++                        atomic_store_explicit(&g_hdr->lock_word, 0u, memory_order_release);
++                        os_sync_wake_by_address_all(&g_hdr->lock_word, sizeof(uint32_t),
++                                                    OS_SYNC_WAKE_BY_ADDRESS_SHARED);
++                    }
++                }
++            }
++        }
++        atomic_store_explicit(&g_hdr->lock_owner_host, me, memory_order_relaxed);
++        uint32_t s = atomic_load_explicit(&g_hdr->wseq, memory_order_relaxed);
++        atomic_store_explicit(&g_hdr->wseq, (s + 1u) | 1u, memory_order_seq_cst);
++    }
+ }
+ 
+ void fam_unlock(void)
+ {
+-    struct flock fl = { .l_type = F_UNLCK, .l_whence = SEEK_SET, .l_start = 0, .l_len = 1 };
+-    fcntl(g_fd, F_SETLK, &fl);
++    if (g_hdr) {
++        uint32_t s = atomic_load_explicit(&g_hdr->wseq, memory_order_relaxed);
++        atomic_store_explicit(&g_hdr->wseq, (s + 1u) & ~1u, memory_order_release);
++        atomic_store_explicit(&g_hdr->lock_owner_host, 0, memory_order_relaxed);
++        uint32_t prev = atomic_exchange_explicit(&g_hdr->lock_word, 0u, memory_order_release);
++        if (prev == 2u) {
++            os_sync_wake_by_address_any(&g_hdr->lock_word, sizeof(uint32_t),
++                                        OS_SYNC_WAKE_BY_ADDRESS_SHARED);
++        }
++    }
+     pthread_mutex_unlock(&g_mutex);
+ }
+ 
+@@ -267,6 +341,23 @@ int lkd_proc_lookup(int32_t pid, lkd_proc_info *out)
+     int r = -LX_ESRCH;
+     /* A process of this host process: refresh its record first (state, threads, comm). */
+     lkd_task *t = lkd_task_lookup(pid);
++    if (!t && g_hdr) {
++        /* Lock-free seqlock fast path for cross-process lookups (zero fcntl syscalls). */
++        for (int tries = 0; tries < 4; tries++) {
++            uint32_t s0 = atomic_load_explicit(&g_hdr->wseq, memory_order_acquire);
++            if (s0 & 1u) break;
++            struct fam_proc *p = fam_proc_find(pid);
++            lkd_proc_info tmp;
++            int found = 0;
++            if (p) { tmp = p->info; found = 1; }
++            atomic_thread_fence(memory_order_acquire);
++            uint32_t s1 = atomic_load_explicit(&g_hdr->wseq, memory_order_acquire);
++            if (s0 == s1) {
++                if (found) { *out = tmp; return 0; }
++                return -LX_ESRCH;
++            }
++        }
++    }
+     fam_lock();
+     if (t) { task_publish_locked(t); lkd_task_put(t); }
+     struct fam_proc *p = fam_proc_find(pid);
+@@ -281,6 +372,22 @@ int lkd_tid_lookup(int32_t tid, lkd_tid_info *out)
+     int r = -LX_ESRCH;
+     /* Local threads: refresh the record first so the answer is current. */
+     lkd_task *t = lkd_task_lookup(tid);
++    if (!t && g_hdr) {
++        for (int tries = 0; tries < 4; tries++) {
++            uint32_t s0 = atomic_load_explicit(&g_hdr->wseq, memory_order_acquire);
++            if (s0 & 1u) break;
++            struct fam_tid *p = fam_tid_find(tid);
++            lkd_tid_info tmp;
++            int found = 0;
++            if (p) { tmp = p->info; found = 1; }
++            atomic_thread_fence(memory_order_acquire);
++            uint32_t s1 = atomic_load_explicit(&g_hdr->wseq, memory_order_acquire);
++            if (s0 == s1) {
++                if (found) { *out = tmp; return 0; }
++                return -LX_ESRCH;
++            }
++        }
++    }
+     fam_lock();
+     if (t) task_publish_locked(t);
+     struct fam_tid *p = fam_tid_find(tid);
 diff --git a/lkd/src/task/sys.c b/lkd/src/task/sys.c
 index 8754713..3698abe 100644
 --- a/lkd/src/task/sys.c
@@ -1642,7 +2912,7 @@ index e490f1c..21eb820 100755
  codesign -s - -f "$S/bin/wsd"
  codesign -d --entitlements - "$S/bin/wsd" 2>&1 | tail -2
 diff --git a/wsd/wsd.m b/wsd/wsd.m
-index 11091f1..718fd70 100644
+index 11091f1..a5c2feb 100644
 --- a/wsd/wsd.m
 +++ b/wsd/wsd.m
 @@ -15,6 +15,7 @@
@@ -1661,11 +2931,33 @@ index 11091f1..718fd70 100644
  static const uint32_t kHeadlessWidth = 320;
  static const uint32_t kHeadlessHeight = 180;
  static uint32_t g_mode_width_px, g_mode_height_px; /* SET_DISPLAY_MODE: the size a game switched the display to, 0: that side is not lowered */
-@@ -228,9 +230,10 @@ @interface WsdWindow : NSObject <NSWindowDelegate>
+@@ -178,8 +180,19 @@ static void probe_frame(WsdBuffer *b, uint64_t client_ns, uint64_t rx_ns) {
+   g_probe_have_last = YES;
+ }
+ 
+-@interface WsdView : NSView
++@interface WsdView : NSView <NSTextInputClient>
+ @property(weak) id owner; /* WsdWindow */
++@property(strong) NSMutableString *imeMarkedText;
++@property NSRange imeMarkedSelectedRange;
++@property(strong) NSMutableIndexSet *imeSwallowedKeys;
++@property(strong) NSEvent *imeCurrentEvent;
++@property BOOL imeWasComposing;
++@property BOOL imeHandledKey;
++@property BOOL imeLoggedOnce;
++@property BOOL imeHasMousePt;
++@property NSPoint imeLastMousePt;
++@property(copy) dispatch_block_t imeClipRestoreBlock;
++- (void)cancelImeComposition;
+ @end
+ 
+ /* Wine draws the frame of most game windows itself, so they are created borderless; a borderless NSWindow refuses
+@@ -228,9 +241,11 @@ @interface WsdWindow : NSObject <NSWindowDelegate>
  @property int redisplayTries;
  @property uint64_t pendingSerial, pendingClientNs, pendingReceivedNs;
  @property uint32_t replaced, nPresented, nZero;
 +@property NSUInteger inFlightDrawables;
++@property uint64_t inFlightSinceNs;
  /* present interval statistics (logged every 120 shown frames per plane) */
 -@property uint64_t statLastNs, statSumNs, statMaxNs, statMinNs;
 -@property uint32_t statCount;
@@ -1674,7 +2966,7 @@ index 11091f1..718fd70 100644
  @property BOOL relative, clip, fullscreen, transitioning;
  @property BOOL nativeFullscreen, nativeFullscreenTransition, clientFullscreen, hasSavedStyle;
  @property BOOL directScanout, presentationHidden;
-@@ -1223,7 +1226,7 @@ static NSWindowStyleMask style_mask(uint32_t style) {
+@@ -1223,7 +1238,7 @@ static NSWindowStyleMask style_mask(uint32_t style) {
    l.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
    l.framebufferOnly = YES;
    l.maximumDrawableCount = 3;
@@ -1683,17 +2975,318 @@ index 11091f1..718fd70 100644
    l.allowsNextDrawableTimeout = YES;
    l.contentsGravity = kCAGravityResize;
    return l;
-@@ -1847,7 +1850,8 @@ - (void)tick:(CADisplayLink *)link {
+@@ -1232,6 +1247,15 @@ static NSWindowStyleMask style_mask(uint32_t style) {
+ 
+ 
+ @implementation WsdView
++- (instancetype)initWithFrame:(NSRect)frameRect {
++  self = [super initWithFrame:frameRect];
++  if (self) {
++    _imeMarkedText = [NSMutableString string];
++    _imeMarkedSelectedRange = NSMakeRange(0, 0);
++    _imeSwallowedKeys = [NSMutableIndexSet indexSet];
++  }
++  return self;
++}
+ - (BOOL)acceptsFirstResponder { return YES; }
+ - (BOOL)acceptsFirstMouse:(NSEvent *)e { return YES; }
+ - (BOOL)wantsUpdateLayer { return YES; }
+@@ -1267,7 +1291,13 @@ - (BOOL)performKeyEquivalent:(NSEvent *)e {
+     uint32_t key = 0;
+     switch (e.keyCode) {
+     case kVK_ANSI_V:
+-      sync_clipboard_if_changed(NO);
++      if (self.imeClipRestoreBlock) {
++        dispatch_block_cancel(self.imeClipRestoreBlock);
++        self.imeClipRestoreBlock = nil;
++        sync_clipboard_if_changed(YES);
++      } else {
++        sync_clipboard_if_changed(NO);
++      }
+       key = kVK_ANSI_V;
+       break;
+     case kVK_ANSI_C: key = kVK_ANSI_C; break;
+@@ -1291,6 +1321,169 @@ - (BOOL)performKeyEquivalent:(NSEvent *)e {
+   return [super performKeyEquivalent:e];
+ }
+ 
++- (void)cancelImeComposition {
++  if (self.imeMarkedText.length > 0) {
++    [self.inputContext discardMarkedText];
++    [self.imeMarkedText setString:@""];
++    self.imeMarkedSelectedRange = NSMakeRange(0, 0);
++  }
++  [self.imeSwallowedKeys removeAllIndexes];
++}
++
++- (void)commitImeText:(NSString *)text {
++  if (!text.length || !self.ww || !self.ww.client) return;
++  NSData *utf8 = [text dataUsingEncoding:NSUTF8StringEncoding];
++  if (!utf8 || !utf8.length) return;
++  if (utf8.length > WSD_MAX_PAYLOAD) {
++    const uint8_t *bytes = utf8.bytes;
++    NSUInteger len = WSD_MAX_PAYLOAD;
++    while (len > 0 && (bytes[len] & 0xC0) == 0x80) len--;
++    utf8 = [NSData dataWithBytes:bytes length:len];
++  }
++  if (!utf8.length) return;
++
++  if (!self.imeLoggedOnce) {
++    self.imeLoggedOnce = YES;
++    LOG("window %u: macOS IME text commit active", self.ww.windowId);
++  }
++
++  /* Release any held modifiers (e.g. Shift when typing full-width '！'/'？') so
++   * Wine sees a clean Ctrl+V instead of Ctrl+Shift+V. */
++  static const uint16_t kMods[] = {kVK_Shift, kVK_RightShift, kVK_Option, kVK_RightOption,
++                                   kVK_Command, kVK_RightCommand, kVK_Control, kVK_RightControl};
++  BOOL wasHeld[sizeof(kMods) / sizeof(kMods[0])] = {0};
++  for (size_t i = 0; i < sizeof(kMods) / sizeof(kMods[0]); i++) {
++    if ([self.ww.heldKeys containsIndex:kMods[i]]) {
++      wasHeld[i] = YES;
++      [self sendShortcutKey:kMods[i] down:NO mods:0];
++    }
++  }
++
++  /* FIFO socket ordering guarantees wineobelisk applies WSD_EV_CLIPBOARD before
++   * dispatching the synthetic Ctrl+V that follows on the same stream. */
++  [self.ww.client send:WSD_EV_CLIPBOARD payload:utf8.bytes len:(uint32_t)utf8.length extra:nil];
++  uint32_t ctrl_mod = (uint32_t)(NSEventModifierFlagControl >> 16);
++  [self sendShortcutKey:kVK_Control down:YES mods:ctrl_mod];
++  [self sendShortcutKey:kVK_ANSI_V down:YES mods:ctrl_mod];
++  [self sendShortcutKey:kVK_ANSI_V down:NO mods:ctrl_mod];
++  [self sendShortcutKey:kVK_Control down:NO mods:0];
++
++  /* Re-assert Shift/Option if the user is still physically holding them. */
++  for (size_t i = 0; i < 4; i++) {
++    if (wasHeld[i] && CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, kMods[i])) {
++      [self sendShortcutKey:kMods[i] down:YES mods:(uint32_t)(NSEvent.modifierFlags >> 16)];
++    }
++  }
++
++  /* Restore the user's real macOS pasteboard to Wine after a short debounce so
++   * IME commits never clobber the clipboard permanently. */
++  if (self.imeClipRestoreBlock) {
++    dispatch_block_cancel(self.imeClipRestoreBlock);
++    self.imeClipRestoreBlock = nil;
++  }
++  __weak WsdView *weakSelf = self;
++  dispatch_block_t restore = dispatch_block_create(0, ^{
++    WsdView *sv = weakSelf;
++    if (!sv || !sv.ww || !sv.ww.client) return;
++    sv.imeClipRestoreBlock = nil;
++    NSData *orig = current_pasteboard_utf8();
++    [sv.ww.client send:WSD_EV_CLIPBOARD payload:orig.length ? orig.bytes : NULL len:(uint32_t)orig.length extra:nil];
++  });
++  self.imeClipRestoreBlock = restore;
++  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), dispatch_get_main_queue(), restore);
++}
++
++/* ---- NSTextInputClient (macOS CJK / WeChat IME support) ---- */
++- (void)insertText:(id)string replacementRange:(NSRange)replacementRange {
++  (void)replacementRange;
++  NSString *text = [string isKindOfClass:[NSAttributedString class]] ? [(NSAttributedString *)string string]
++                                                                    : (NSString *)string;
++  BOOL wasComposing = self.imeWasComposing || self.imeMarkedText.length > 0;
++  [self.imeMarkedText setString:@""];
++  self.imeMarkedSelectedRange = NSMakeRange(0, 0);
++  if (!text.length) {
++    if (wasComposing) self.imeHandledKey = YES;
++    return;
++  }
++  /* Plain single ASCII character typed outside composition (e.g. WASD or English):
++   * let normal hardware WSD_EV_KEY handle it so key-hold and games stay native. */
++  if (!wasComposing && self.imeCurrentEvent && text.length == 1 && [text characterAtIndex:0] < 0x80 &&
++      [[self.imeCurrentEvent characters] isEqualToString:text]) {
++    return;
++  }
++  self.imeHandledKey = YES;
++  [self commitImeText:text];
++}
++
++- (void)doCommandBySelector:(SEL)selector {
++  (void)selector;
++  /* Leave imeHandledKey untouched: when not composing, Return/Backspace/Arrows/Esc
++   * fall through to normal WSD_EV_KEY. When composing, setMarkedText/unmarkText or
++   * handleEvent: already consumes the key. */
++}
++
++- (void)setMarkedText:(id)string selectedRange:(NSRange)selectedRange replacementRange:(NSRange)replacementRange {
++  (void)replacementRange;
++  NSString *text = [string isKindOfClass:[NSAttributedString class]] ? [(NSAttributedString *)string string]
++                                                                    : (NSString *)string;
++  [self.imeMarkedText setString:text ?: @""];
++  NSUInteger len = self.imeMarkedText.length;
++  NSUInteger loc = MIN(selectedRange.location, len);
++  NSUInteger slen = MIN(selectedRange.length, len - loc);
++  self.imeMarkedSelectedRange = NSMakeRange(loc, slen);
++  self.imeHandledKey = YES;
++}
++
++- (void)unmarkText {
++  if (self.imeMarkedText.length > 0) self.imeHandledKey = YES;
++  [self.imeMarkedText setString:@""];
++  self.imeMarkedSelectedRange = NSMakeRange(0, 0);
++}
++
++- (NSRange)selectedRange {
++  if (self.imeMarkedText.length > 0) return self.imeMarkedSelectedRange;
++  return NSMakeRange(0, 0);
++}
++
++- (NSRange)markedRange {
++  if (self.imeMarkedText.length > 0) return NSMakeRange(0, self.imeMarkedText.length);
++  return NSMakeRange(NSNotFound, 0);
++}
++
++- (BOOL)hasMarkedText {
++  return self.imeMarkedText.length > 0;
++}
++
++- (nullable NSAttributedString *)attributedSubstringForProposedRange:(NSRange)range
++                                                          actualRange:(nullable NSRangePointer)actualRange {
++  NSUInteger len = self.imeMarkedText.length;
++  if (!len || range.location >= len) return nil;
++  NSRange clamped = NSMakeRange(range.location, MIN(range.length, len - range.location));
++  if (actualRange) *actualRange = clamped;
++  return [[NSAttributedString alloc] initWithString:[self.imeMarkedText substringWithRange:clamped]];
++}
++
++- (NSArray<NSAttributedStringKey> *)validAttributesForMarkedText {
++  return @[];
++}
++
++- (NSRect)firstRectForCharacterRange:(NSRange)range actualRange:(nullable NSRangePointer)actualRange {
++  if (actualRange) *actualRange = range;
++  NSRect b = self.bounds;
++  CGFloat x = self.imeHasMousePt ? self.imeLastMousePt.x : (b.size.width * 0.5);
++  CGFloat y = self.imeHasMousePt ? self.imeLastMousePt.y : (b.size.height * 0.22);
++  x = MAX(20.0, MIN(x, MAX(20.0, b.size.width - 20.0)));
++  y = MAX(20.0, MIN(y, MAX(20.0, b.size.height - 20.0)));
++  NSRect local = NSMakeRect(x, y, 1.0, 20.0);
++  NSRect winRect = [self convertRect:local toView:nil];
++  return self.window ? [self.window convertRectToScreen:winRect] : winRect;
++}
++
++- (NSUInteger)characterIndexForPoint:(NSPoint)point {
++  (void)point;
++  return NSNotFound;
++}
++
+ - (void)key:(NSEvent *)e down:(BOOL)down {
+   struct wsd_ev_key k = {self.ww.windowId,
+                          (down ? WSD_KEY_DOWN : 0) | (e.isARepeat ? WSD_KEY_REPEAT : 0) | [self iso:e] | [self synth],
+@@ -1299,9 +1492,40 @@ - (void)key:(NSEvent *)e down:(BOOL)down {
+   [self.ww noteKey:e.keyCode down:down];
+   [self.ww sendEvent:WSD_EV_KEY payload:&k len:sizeof(k) extra:chars];
+ }
+-- (void)keyDown:(NSEvent *)e { [self key:e down:YES]; }
+-- (void)keyUp:(NSEvent *)e { [self key:e down:NO]; }
++- (void)keyDown:(NSEvent *)e {
++  if (self.ww.relative) {
++    [self cancelImeComposition];
++    [self key:e down:YES];
++    return;
++  }
++  NSEventModifierFlags mods = e.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
++  BOOL composing = self.imeMarkedText.length > 0;
++  if (!composing && (mods & (NSEventModifierFlagCommand | NSEventModifierFlagControl))) {
++    [self key:e down:YES];
++    return;
++  }
++  self.imeWasComposing = composing;
++  self.imeHandledKey = NO;
++  self.imeCurrentEvent = e;
++  BOOL ctxHandled = [self.inputContext handleEvent:e];
++  self.imeCurrentEvent = nil;
++  BOOL stillComposing = self.imeMarkedText.length > 0;
++  if (self.imeHandledKey || stillComposing || (self.imeWasComposing && ctxHandled)) {
++    [self.imeSwallowedKeys addIndex:e.keyCode];
++    return;
++  }
++  [self.imeSwallowedKeys removeIndex:e.keyCode];
++  [self key:e down:YES];
++}
++- (void)keyUp:(NSEvent *)e {
++  if ([self.imeSwallowedKeys containsIndex:e.keyCode]) {
++    [self.imeSwallowedKeys removeIndex:e.keyCode];
++    return;
++  }
++  [self key:e down:NO];
++}
+ - (void)flagsChanged:(NSEvent *)e {
++  if (!self.ww.relative) [self.inputContext handleEvent:e];
+   NSEventModifierFlags bit = 0;
+   switch (e.keyCode) {
+   case kVK_Shift: case kVK_RightShift: bit = NSEventModifierFlagShift; break;
+@@ -1322,7 +1546,12 @@ - (void)button:(NSEvent *)e which:(uint32_t)b down:(BOOL)down {
+   [self pixelPoint:e x:&m.x y:&m.y];
+   [self.ww sendEvent:WSD_EV_BUTTON payload:&m len:sizeof(m) extra:nil];
+ }
+-- (void)mouseDown:(NSEvent *)e { [self button:e which:0 down:YES]; }
++- (void)mouseDown:(NSEvent *)e {
++  self.imeLastMousePt = [self convertPoint:e.locationInWindow fromView:nil];
++  self.imeHasMousePt = YES;
++  if (self.imeMarkedText.length > 0) [self.inputContext handleEvent:e];
++  [self button:e which:0 down:YES];
++}
+ - (void)mouseUp:(NSEvent *)e { [self button:e which:0 down:NO]; }
+ - (void)rightMouseDown:(NSEvent *)e { [self button:e which:1 down:YES]; }
+ - (void)rightMouseUp:(NSEvent *)e { [self button:e which:1 down:NO]; }
+@@ -1504,6 +1733,7 @@ - (void)windowDidResignKey:(NSNotification *)n {
+     g_relative_global = NO;
+     LOG("window %u: focus lost, relative mouse suspended", self.windowId);
+   }
++  [self.view cancelImeComposition];
+   [self releaseHeldKeys];
+   struct wsd_window_flag f = {self.windowId, 0};
+   [self sendEvent:WSD_EV_FOCUS payload:&f len:sizeof(f) extra:nil];
+@@ -1713,6 +1943,9 @@ - (void)windowDidMove:(NSNotification *)n {
+ - (void)windowDidChangeOcclusionState:(NSNotification *)n {
+   BOOL shown = (self.window.occlusionState & NSWindowOcclusionStateVisible) != 0;
+   LOG("window %u %s", self.windowId, shown ? "shown by macOS" : "not shown by macOS: its frames wait");
++  if (shown && self.overlay && self.overlay.pendingBuffer && [self.overlay canPresentNow:now_ns() maxInFlight:2]) {
++    [self.overlay tickPlane];
++  }
+ }
+ /* Also sent after WINDOW_MINIMIZE (the animation ends later): the client ignores a state it already has. */
+ - (void)windowDidMiniaturize:(NSNotification *)n {
+@@ -1828,6 +2061,22 @@ - (void)releaseBuffer:(WsdBuffer *)b serial:(uint64_t)serial shown:(BOOL)shown {
+ }
+ 
+ /* Display-link tick: encode the latest pending frame, if any. */
++- (BOOL)canPresentNow:(uint64_t)now maxInFlight:(NSUInteger)maxInFlight {
++  if (self.inFlightDrawables < maxInFlight) return YES;
++  /* QuartzCore/Metal may drop addPresentedHandler when a drawable is discarded
++   * (resize, occlusion, cursor/display transition). Recover after 50 ms so the
++   * plane can never deadlock permanently. */
++  if (self.inFlightSinceNs && now > self.inFlightSinceNs && (now - self.inFlightSinceNs) >= 50000000ULL) {
++    LOG("window %u %s: presented handler missed after %.1f ms (inFlight=%lu), resetting",
++        self.windowId, self.isOverlay ? "overlay" : "base",
++        (now - self.inFlightSinceNs) / 1e6, (unsigned long)self.inFlightDrawables);
++    self.inFlightDrawables = 0;
++    self.inFlightSinceNs = 0;
++    return YES;
++  }
++  return NO;
++}
++
+ - (void)tick:(CADisplayLink *)link {
+   if (self.directScanout) {
+     /* Root CAMetalLayer is owned directly by the fullscreen D3D overlay for Direct-to-Display.
+@@ -1847,7 +2096,10 @@ - (void)tick:(CADisplayLink *)link {
    } else {
      [self tickPlane];
    }
 -  if (self.overlay) [self.overlay tickPlane];
-+  NSUInteger maxInFlight = g_no_vsync ? 2 : 1;
-+  if (self.overlay && (g_frame_gen || self.overlay.inFlightDrawables < maxInFlight)) [self.overlay tickPlane];
++  /* CADisplayLink fires once per vblank: allow up to 2 drawables pipelined across
++   * vblanks so high-FPS apps never drop to half-refresh when addPresentedHandler
++   * arrives 1–2 vblanks after commit. */
++  if (self.overlay && (g_frame_gen || [self.overlay canPresentNow:now_ns() maxInFlight:2])) [self.overlay tickPlane];
  }
  
  - (CGSize)presentationSizeForWidth:(NSUInteger)bufWidth height:(NSUInteger)bufHeight {
-@@ -1924,7 +1928,13 @@ - (void)prepareFrameGenFor:(WsdBuffer *)buffer {
+@@ -1924,7 +2176,13 @@ - (void)prepareFrameGenFor:(WsdBuffer *)buffer {
      desc.outputWidth = buffer.width;
      desc.outputHeight = buffer.height;
      if (@available(macOS 27.0, *)) {
@@ -1707,27 +3300,31 @@ index 11091f1..718fd70 100644
      }
      id<MTLFXFrameInterpolator> fi = [desc newFrameInterpolatorWithDevice:g_dev];
      if (!fi) {
-@@ -2075,6 +2085,8 @@ - (void)tickPlane {
+@@ -2075,6 +2333,9 @@ - (void)tickPlane {
    if (!CGSizeEqualToSize(self.layer.drawableSize, want)) self.layer.drawableSize = want;
    id<CAMetalDrawable> d = [self.layer nextDrawable];
    if (!d) return; /* keep it pending */
 +  self.inFlightDrawables++;
++  self.inFlightSinceNs = tick_ns;
 +  __block BOOL drawableCounted = YES;
  
    if (presentHeldReal) {
      self.fgRealPending = NO;
-@@ -2193,6 +2205,10 @@ - (void)tickPlane {
+@@ -2193,6 +2454,13 @@ - (void)tickPlane {
      e2.presented_ns = (uint64_t)(dr.presentedTime * 1e9);
      dispatch_async(dispatch_get_main_queue(), ^{
        WsdWindow *sw = weakSelf;
 +      if (drawableCounted) {
 +        drawableCounted = NO;
-+        if (sw && sw.inFlightDrawables > 0) sw.inFlightDrawables--;
++        if (sw && sw.inFlightDrawables > 0) {
++          sw.inFlightDrawables--;
++          sw.inFlightSinceNs = sw.inFlightDrawables ? now_ns() : 0;
++        }
 +      }
        if (e2.presented_ns) sw.nPresented++; else sw.nZero++;
        if (e2.presented_ns && !redisplay) {
          if (ranFrameGen && sw && ((++sw.fgPresented % 120) == 1))
-@@ -2217,11 +2233,17 @@ - (void)tickPlane {
+@@ -2217,11 +2485,17 @@ - (void)tickPlane {
            sw.statSumNs += d;
            if (d > sw.statMaxNs) sw.statMaxNs = d;
            if (!sw.statMinNs || d < sw.statMinNs) sw.statMinNs = d;
@@ -1746,16 +3343,16 @@ index 11091f1..718fd70 100644
            }
          }
          sw.statLastNs = e2.presented_ns;
-@@ -2232,6 +2254,8 @@ - (void)tickPlane {
+@@ -2232,6 +2506,8 @@ - (void)tickPlane {
          sw.redisplay = YES;
        }
        if (b && !redisplay) [weakSelf sendEvent:WSD_EV_PRESENTED payload:&e2 len:sizeof(e2) extra:nil];
-+      NSUInteger maxInFlight = g_no_vsync ? 2 : 1;
-+      if (sw && sw.pendingBuffer && !g_frame_gen && sw.inFlightDrawables < maxInFlight) [sw tickPlane];
++      NSUInteger maxImm = g_no_vsync ? 2 : 1;
++      if (sw && sw.pendingBuffer && !g_frame_gen && [sw canPresentNow:now_ns() maxInFlight:maxImm]) [sw tickPlane];
      });
    }];
    [cb presentDrawable:d];
-@@ -2241,21 +2265,28 @@ - (void)tickPlane {
+@@ -2241,21 +2517,28 @@ - (void)tickPlane {
    CAMetalLayer *layer = self.layer;
    [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
      (void)layer;
@@ -1797,7 +3394,7 @@ index 11091f1..718fd70 100644
            sw.fgGpuSumNs += gpuNs;
            if (++sw.fgGpuCount == 120) {
              LOG("window %u: MetalFX FrameGen 120 generated frames (%lux%lu -> %lux%lu%s), GPU avg %.2f ms",
-@@ -2265,11 +2296,7 @@ - (void)tickPlane {
+@@ -2265,11 +2548,7 @@ - (void)tickPlane {
              sw.fgGpuSumNs = 0;
              sw.fgGpuCount = 0;
            }
@@ -1810,7 +3407,7 @@ index 11091f1..718fd70 100644
            sw.spatialGpuSumNs += gpuNs;
            if (++sw.spatialGpuCount == 120) {
              LOG("window %u: MetalFX Spatial 120 frames (%lux%lu -> %lux%lu, %s), GPU avg %.2f ms",
-@@ -2279,11 +2306,10 @@ - (void)tickPlane {
+@@ -2279,11 +2558,10 @@ - (void)tickPlane {
              sw.spatialGpuSumNs = 0;
              sw.spatialGpuCount = 0;
            }
@@ -1825,7 +3422,7 @@ index 11091f1..718fd70 100644
    }];
    [cb commit];
  }
-@@ -2862,15 +2888,77 @@ - (void)attachBuffer:(const struct wsd_buffer_attach *)a {
+@@ -2862,15 +3140,77 @@ - (void)attachBuffer:(const struct wsd_buffer_attach *)a {
    MTLPixelFormat pf = a->format == WSD_FMT_BGRA8 ? MTLPixelFormatBGRA8Unorm
                        : a->format == WSD_FMT_RGBA8 ? MTLPixelFormatRGBA8Unorm
                        : a->format == WSD_FMT_RGB10A2 ? MTLPixelFormatRGB10A2Unorm : MTLPixelFormatInvalid;
@@ -1908,16 +3505,26 @@ index 11091f1..718fd70 100644
      close(fd);
      [self error:WSD_BUFFER_ATTACH code:-EINVAL];
      return;
-@@ -3260,6 +3348,8 @@ - (void)handle:(uint32_t)type data:(const uint8_t *)d len:(uint32_t)n {
+@@ -3033,6 +3373,7 @@ - (void)handle:(uint32_t)type data:(const uint8_t *)d len:(uint32_t)n {
+     WsdWindow *w = [self win:m->window_id req:type];
+     if (!w) break;
+     BOOL on = m->value != 0;
++    if (on) [w.view cancelImeComposition];
+     /* The pointer belongs to the game only while its window is key and shows frames, since disassociating it is
+      * global: a request made before waits, and -windowDidBecomeKey: or the next frame shown takes the pointer. */
+     if (on && (w.stalled || !w.window.keyWindow)) {
+@@ -3260,6 +3601,10 @@ - (void)handle:(uint32_t)type data:(const uint8_t *)d len:(uint32_t)n {
      o.pendingSerial = m->present.serial;
      o.pendingClientNs = m->present.client_time_ns;
      o.pendingReceivedNs = rx;
-+    NSUInteger maxInFlight = g_no_vsync ? 2 : 1;
-+    if (!g_frame_gen && o.inFlightDrawables < maxInFlight) [o tickPlane];
++    /* Present immediately only when idle (inFlight==0, or <2 with --no-vsync);
++     * steady-state vsync presents ride CADisplayLink 1-per-vblank without FIFO pileup. */
++    NSUInteger maxImm = g_no_vsync ? 2 : 1;
++    if (!g_frame_gen && [o canPresentNow:rx maxInFlight:maxImm]) [o tickPlane];
      break;
    }
    case WSD_SET_TITLE: {
-@@ -3759,7 +3849,7 @@ static int parse_render_percent(const char *arg) {
+@@ -3759,7 +4104,7 @@ static int parse_render_percent(const char *arg) {
  int main(int argc, char **argv) {
    @autoreleasepool {
      const char *dir = NULL, *render_percent = NULL;
@@ -1926,7 +3533,7 @@ index 11091f1..718fd70 100644
      for (int i = 1; i < argc; i++) {
        if (!strcmp(argv[i], "--dir") && i + 1 < argc) dir = argv[++i];
        else if (!strcmp(argv[i], "--exit-on-disconnect")) g_exit_on_disconnect = YES;
-@@ -3771,11 +3861,13 @@ int main(int argc, char **argv) {
+@@ -3771,11 +4116,13 @@ int main(int argc, char **argv) {
        else if (!strcmp(argv[i], "--no-voice-processing")) voice_cli = 0;
        else if (!strcmp(argv[i], "--headless")) headless_cli = 1;
        else if (!strcmp(argv[i], "--no-headless")) headless_cli = 0;
@@ -1941,7 +3548,7 @@ index 11091f1..718fd70 100644
        return 2;
      }
      setvbuf(stderr, NULL, _IOLBF, 0);
-@@ -3787,6 +3879,11 @@ int main(int argc, char **argv) {
+@@ -3787,6 +4134,11 @@ int main(int argc, char **argv) {
                          ? preferredFraction : g_render_percent / 100.0;
      g_probe_enabled = getenv("WSD_LATENCY_PROBE") != NULL;
  

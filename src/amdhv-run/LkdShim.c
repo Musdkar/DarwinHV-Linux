@@ -2,6 +2,7 @@
 // Thin C bridge to liblkd internal helpers (keeps C++ engine code free of LKD internal headers).
 #include <lkd/lkd.h>
 
+#include "fd.h"
 #include "mm.h"
 #include "task.h"
 #include "ptrace.h"
@@ -106,6 +107,33 @@ int amdhv_lkd_can_inline(lkd_task* t) {
 }
 
 extern int lkd_trace_level(void);
+
+// Returns 1 if fd refers to an O_NONBLOCK stream/event fd that cannot block in read/write/writev.
+int amdhv_lkd_fd_is_nonblock_io(lkd_task* t, int fd) {
+  if (!t || fd < 0)
+    return 0;
+  lkd_fdobj* o = lkd_fd_get(t, fd, NULL);
+  if (!o)
+    return 0;
+  int ok = 0;
+  switch (o->kind) {
+    case LKD_FD_PIPE:
+    case LKD_FD_SOCKET:
+    case LKD_FD_EVENTFD:
+    case LKD_FD_TIMERFD:
+    case LKD_FD_SIGNALFD:
+      ok = (atomic_load_explicit(&o->status_flags, memory_order_relaxed) & LX_O_NONBLOCK) != 0;
+      break;
+    default:
+      break;
+  }
+  lkd_fdobj_put(o);
+  return ok;
+}
+
+int32_t amdhv_lkd_task_pid(lkd_task* t) {
+  return (t && t->proc) ? t->proc->pid : 0;
+}
 
 // Returns 1 if a direct fast-path return (without entering lkd_syscall) is allowed:
 // tracing is off and syscall user dispatch (PR_SET_SYSCALL_USER_DISPATCH) permits post_rip.
